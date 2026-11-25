@@ -371,6 +371,12 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                         subtitles: Vec::new(),
                         audio_source_index,
                         subtitle_source_index,
+                        external_stream_indexes: detail
+                            .streams
+                            .iter()
+                            .filter(|stream| stream.is_external)
+                            .map(|stream| i64::from(stream.index))
+                            .collect(),
                     })
                     .is_err()
                 {
@@ -951,6 +957,7 @@ mod tests {
                 title: Some("Stereo".into()),
                 codec: Some("aac".into()),
                 is_default: true,
+                is_external: false,
             },
             StreamData {
                 index: 9,
@@ -960,6 +967,7 @@ mod tests {
                 title: Some("5.1".into()),
                 codec: Some("aac".into()),
                 is_default: false,
+                is_external: false,
             },
             StreamData {
                 index: 12,
@@ -969,6 +977,7 @@ mod tests {
                 title: Some("Signs".into()),
                 codec: Some("srt".into()),
                 is_default: false,
+                is_external: false,
             },
         ];
         let mut settings = StoredSettings::default();
@@ -1006,6 +1015,7 @@ mod tests {
                 title: None,
                 codec: Some("aac".into()),
                 is_default: true,
+                is_external: false,
             },
             StreamData {
                 index: 2,
@@ -1015,6 +1025,7 @@ mod tests {
                 title: None,
                 codec: Some("aac".into()),
                 is_default: false,
+                is_external: false,
             },
             StreamData {
                 index: 3,
@@ -1024,6 +1035,7 @@ mod tests {
                 title: None,
                 codec: Some("srt".into()),
                 is_default: true,
+                is_external: false,
             },
             StreamData {
                 index: 4,
@@ -1033,6 +1045,7 @@ mod tests {
                 title: None,
                 codec: Some("srt".into()),
                 is_default: false,
+                is_external: false,
             },
         ];
         let settings = StoredSettings::default();
@@ -1076,6 +1089,7 @@ mod tests {
             title: None,
             codec: Some("srt".into()),
             is_default: true,
+            is_external: false,
         });
         let mut settings = StoredSettings::default();
         settings.playback_preferences.insert(

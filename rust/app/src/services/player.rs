@@ -36,6 +36,11 @@ pub enum PlayerCommand {
         subtitles: Vec<PlayerSubtitleFile>,
         audio_source_index: Option<i64>,
         subtitle_source_index: Option<i64>,
+        /// Jellyfin's indexes of the item's external streams (subtitle and
+        /// audio files beside the video). Jellyfin counts them among the
+        /// container's streams, so they are needed to turn mpv's container
+        /// index into Jellyfin's; see [`jellyfin_stream_index`].
+        external_stream_indexes: Vec<i64>,
     },
     /// Attaches a subtitle that finished downloading after playback began.
     AddSubtitle {
@@ -596,7 +601,8 @@ fn worker_loop(
             match event {
                 Ok(Event::FileLoaded) => {
                     if let Some(load) = load_state.pending_load.take()
-                        && let Err(error) = finish_load(&mpv, load)
+                        && let Err(error) =
+                            finish_load(&mpv, load, &load_state.external_stream_indexes)
                     {
                         event_sink(PlayerEvent::Error(format!(
                             "post-load setup failed: {error}"
@@ -612,7 +618,7 @@ fn worker_loop(
                     poll_now = true;
                     event_sink(PlayerEvent::Loaded);
                     event_sink(PlayerEvent::HardwarePath(hardware));
-                    event_sink(read_tracks(&mpv));
+                    event_sink(read_tracks(&mpv, &load_state.external_stream_indexes));
                     event_sink(read_chapters(&mpv));
                 }
                 Ok(Event::PropertyChange {
@@ -751,6 +757,8 @@ struct LoadState {
     /// The user chose a subtitle track (or none) since this file loaded, so
     /// a subtitle that finishes downloading later must not override that.
     subtitle_chosen: bool,
+    /// From `Load`, for the whole file: see [`jellyfin_stream_index`].
+    external_stream_indexes: Vec<i64>,
 }
 
 fn apply_command(
@@ -776,7 +784,9 @@ fn apply_command(
             subtitles,
             audio_source_index,
             subtitle_source_index,
+            external_stream_indexes,
         } => {
+            state.external_stream_indexes = external_stream_indexes;
             *pending_load = Some(PendingLoad {
                 start_seconds,
                 subtitles,
@@ -825,7 +835,7 @@ fn apply_command(
             );
             // The track list is the only thing the subtitle menu is built
             // from, so it has to be re-read for the new entry to appear.
-            event_sink(read_tracks(mpv));
+            event_sink(read_tracks(mpv, &state.external_stream_indexes));
             Ok(())
         }
         PlayerCommand::TogglePaused => mpv.command(&["cycle", "pause"]),
@@ -909,7 +919,30 @@ fn read_chapters(mpv: &Mpv) -> PlayerEvent {
     PlayerEvent::Chapters(chapters)
 }
 
-fn read_tracks(mpv: &Mpv) -> PlayerEvent {
+/// Jellyfin's index for the container stream mpv reports as `ff_index`.
+///
+/// Jellyfin numbers a file's streams in one sequence with its external
+/// files: Jellyfin 10.9 and later put the external ones first and shift every
+/// container stream up by their count, older servers append them. Walking the
+/// external indexes in order and stepping over each one at or below the
+/// candidate handles both, and any mix. Without this, a movie with an
+/// external subtitle matched each Jellyfin audio stream to the container
+/// stream after it: the menu lost a track and the wrong one could play.
+fn jellyfin_stream_index(ff_index: i64, external_stream_indexes: &[i64]) -> i64 {
+    let mut sorted = external_stream_indexes.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.into_iter().fold(
+        ff_index,
+        |index, external| {
+            if external <= index { index + 1 } else { index }
+        },
+    )
+}
+
+/// mpv's audio and subtitle tracks, each embedded one carrying its Jellyfin
+/// stream index in `source_index`; files added with `sub-add` carry none.
+fn read_tracks(mpv: &Mpv, external_stream_indexes: &[i64]) -> PlayerEvent {
     let count = mpv.get_i64("track-list/count").unwrap_or(0);
     let mut audio = Vec::new();
     let mut subtitles = Vec::new();
@@ -923,8 +956,12 @@ fn read_tracks(mpv: &Mpv) -> PlayerEvent {
         };
         let language = mpv.get_string(&format!("{prefix}/lang")).ok();
         let title = mpv.get_string(&format!("{prefix}/title")).ok();
-        let source_index = mpv.get_i64(&format!("{prefix}/ff-index")).ok();
         let external_filename = mpv.get_string(&format!("{prefix}/external-filename")).ok();
+        let source_index = mpv
+            .get_i64(&format!("{prefix}/ff-index"))
+            .ok()
+            .filter(|_| external_filename.is_none())
+            .map(|ff_index| jellyfin_stream_index(ff_index, external_stream_indexes));
         let label = track_label(id, language.as_deref(), title.as_deref());
         let track = PlayerTrack {
             id,
@@ -961,7 +998,11 @@ fn track_label(id: i64, language: Option<&str>, title: Option<&str>) -> String {
     }
 }
 
-fn finish_load(mpv: &Mpv, load: PendingLoad) -> Result<(), libmpv::Error> {
+fn finish_load(
+    mpv: &Mpv,
+    load: PendingLoad,
+    external_stream_indexes: &[i64],
+) -> Result<(), libmpv::Error> {
     if load.start_seconds > 0.0 {
         mpv.command(&["seek", &load.start_seconds.to_string(), "absolute+exact"])?;
     }
@@ -973,7 +1014,7 @@ fn finish_load(mpv: &Mpv, load: PendingLoad) -> Result<(), libmpv::Error> {
             mpv.command(&["sub-add", path, flag, title, language])?;
         }
     }
-    let tracks = match read_tracks(mpv) {
+    let tracks = match read_tracks(mpv, external_stream_indexes) {
         PlayerEvent::Tracks {
             audio, subtitles, ..
         } => (audio, subtitles),
@@ -1054,6 +1095,24 @@ fn classify_hwdec(value: &str) -> HardwareDecodePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_indexes_map_to_jellyfin_indexes_around_external_streams() {
+        // Wet Hot American Summer on Jellyfin 10.9+: the external English
+        // subtitle is stream 0, so the container's video, FLAC, AC3
+        // commentary and PGS subtitles (ff-index 0..=4) are Jellyfin 1..=5.
+        let externals = [0];
+        let mapped = (0..5)
+            .map(|ff_index| jellyfin_stream_index(ff_index, &externals))
+            .collect::<Vec<_>>();
+        assert_eq!(mapped, [1, 2, 3, 4, 5]);
+        // No external streams: the indexes are the container's.
+        assert_eq!(jellyfin_stream_index(3, &[]), 3);
+        // Older servers append external streams after the container's.
+        assert_eq!(jellyfin_stream_index(3, &[6, 7]), 3);
+        // Two external files first, given out of order.
+        assert_eq!(jellyfin_stream_index(0, &[1, 0]), 2);
+    }
 
     #[test]
     fn classifies_hardware_decode_paths_without_hiding_software() {

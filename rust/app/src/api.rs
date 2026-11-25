@@ -1583,6 +1583,7 @@ impl From<LibraryItem> for DetailItemData {
                 title: stream.display_title.clone(),
                 codec: stream.codec.clone(),
                 is_default: stream.is_default,
+                is_external: stream.is_external,
             })
             .collect();
         let directors = person_names(&item.people, "Director");
@@ -2333,6 +2334,8 @@ struct ItemMediaStream {
     codec: Option<String>,
     #[serde(rename = "IsDefault", default)]
     is_default: bool,
+    #[serde(rename = "IsExternal", default)]
+    is_external: bool,
     #[serde(rename = "Width")]
     width: Option<i32>,
     #[serde(rename = "Height")]

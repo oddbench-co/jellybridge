@@ -121,6 +121,10 @@ pub struct StreamData {
     pub title: Option<String>,
     pub codec: Option<String>,
     pub is_default: bool,
+    /// Served from a file beside the video (Jellyfin's `IsExternal`), not
+    /// from the container. Jellyfin numbers these among the container's own
+    /// streams, which shifts the container streams' indexes.
+    pub is_external: bool,
 }
 
 #[derive(Clone, Debug)]
