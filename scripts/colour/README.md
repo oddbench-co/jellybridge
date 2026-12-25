@@ -1,0 +1,99 @@
+# Embedded playback colour check (Linux)
+
+Run from the checkout root. The first command is the regression test. The
+second is an optional, independent check of the generated signals.
+
+```sh
+python3 scripts/colour/check.py
+python3 scripts/colour/check.py --reference-only
+```
+
+Use Python 3.10+, the pinned Rust toolchain with the locked crates cached,
+libmpv.so.2, EGL 1.5 with libEGL.so and Mesa llvmpipe, x265 with 10-bit
+and Dolby Vision support, mkvmerge with Dolby Vision support, ffmpeg and
+ffprobe with HEVC and frame Dolby Vision side data. The reference additionally
+needs xvfb-run, Xauth and mpv with Lua and gpu-next/OpenGL. Tested with x265
+4.4, mkvmerge 103, FFmpeg 9.1, mpv 0.42, libplacebo 7.387 and Mesa 26.3.
+Missing tools, missing metadata, timeouts and missing results fail the run.
+
+## What runs
+
+The runner adds a test module to a temporary copy of the binary crate under
+`target/` and builds it with `scripts/cargo-env.sh test --locked --offline`.
+Only the build cache in `target/colour-probe/` persists. The probe has a
+fresh home, temporary and config directories, no desktop display, no audio
+and no hardware decoder. It loads the system libmpv. No account or media
+is needed. A loopback HTTP fixture supplies Jellyfin responses and only
+serves static streams. It uses [Jellyfin's integer DV flags](https://github.com/jellyfin/jellyfin/blob/master/MediaBrowser.Model/Entities/MediaStream.cs).
+
+The real `play_item_by_id` flow requests item details and PlaybackInfo,
+prepares the proxy, configures the player and loads each item. One player
+and one `RenderHost` survive the switches. The probe pumps draws in place
+of the egui window and reads the final blit on a surfaceless EGL RGBA8
+pbuffer. It leaves the colour options at the client's defaults.
+
+1. Play SDR, Profile 5, HDR10, Profile 5 without a Jellyfin range/profile
+   hint (`blind`), then SDR again. SDR swaps the halves and HDR10 reverses
+   the bars to expose stale video. The probe restores their order for
+   comparisons.
+2. Play `broken`, with the Profile 5 configuration record intact but all
+   RPU NALs removed, then check SDR recovery. The damaged item can be
+   refused explicitly or rendered with correct colours. The intact items
+   must render. A server transcode route is unavailable.
+3. Sample up to five new draws per item. The last three must pass since
+   the previous picture can survive a load event. More than two loads,
+   PlaybackInfo requests or stream requests for these tiny clips signals a
+   retry loop. Each item has a ten-second deadline.
+
+SDR must match the generated RGB codes within six counts. HDR needs neutral
+greys, separated midtones and a mapped 1000-nit highlight (at least 220/255,
+versus about 192/255 for direct PQ). Each channel in the four coloured bars
+must match the corresponding measured 4- or 80-nit grey. The tolerance is
+32 counts or one third of the grey separation, whichever is smaller. This
+allows different tone and gamut mapping curves.
+
+At `0db501b`, the intact and RPU-stripped Profile 5 signals both rendered
+the red bar as purple `[132,48,168]`. SDR and HDR10 passed. The
+client command exited 1. The separate reference ran mpv gpu-next under
+private Xvfb with a fixed 100-nit BT.709/BT.1886 target and dynamic peak
+detection disabled. Its Profile 5 and HDR10 bars differed by at most one
+count (limit eight), while the damaged control failed the colour check.
+Reference success alone says nothing about the embedded renderer.
+
+## Fixture provenance
+
+`signals.py` generates 12-frame 256×128 Main 10 MKVs from eight synthetic
+BT.709 linear RGB patches. No movie frames or extracted metadata are used.
+HDR10 uses BT.2020 PQ Y′CbCr with mastering metadata. Profile 5 uses full-range
+IPT with identity reshaping. Its matrices invert the
+[Profile 5 RPU transforms](https://github.com/quietvoid/dovi_tool/blob/main/dolby_vision/src/rpu/profiles/profile5.rs)
+and [HPE LMS conversion](https://github.com/haasn/libplacebo/blob/master/src/shaders/colorspace.c)
+in reverse order around ST 2084. The HEVC primaries, transfer and matrix
+are reset to unspecified. ffprobe verifies stream and decoded frame tags,
+compatibility ID 0, no enhancement layer and parsed metadata on every frame.
+
+The 160-byte constant is the first RPU from libdovi 3.4.0
+`dovi_generate_from_json` with the following config. Encode it with
+`dovi_write_unspec62_nalu`, replacing the leading `7c 01` with `00 00 00 01`
+for x265.
+
+```json
+{"profile":"5","length":1,"shots":[{"start":0,"duration":1}],
+ "level6":{"max_display_mastering_luminance":1000,"min_display_mastering_luminance":1,
+           "max_content_light_level":1000,"max_frame_average_light_level":200}}
+```
+
+## Coverage limits
+
+This check exercises an unknown display and an SDR output surface. It cannot
+certify native output, hardware decoding, dynamic reshaping, 4K throughput
+or a particular release bundle. Removing RPUs tests unavailable metadata.
+It does not remove a runtime conversion backend.
+
+For capability-policy tests, keep this SDR expectation even when an HDR or
+DV monitor is advertised but the application surface cannot signal it.
+Verify missing conversion support produces a bounded safe alternative or
+a clear refusal, followed by working SDR. Confirm native HDR or DV separately
+with a negotiated surface, final output transfer and colour space, and the
+corresponding compositor/display signalling. A decode label or source
+profile alone cannot establish native output.
