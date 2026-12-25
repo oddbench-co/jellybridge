@@ -212,14 +212,24 @@ impl RenderHost {
     }
 
     fn inspect_window(&mut self, gl: &glow::Context) {
+        // eframe can replace an EGL surface while the player is closed.
+        // Query the current drawable again before publishing render readiness.
+        if !self.debug_checked || (self.mpv.is_none() && self.slot.visible_entry() == 0) {
+            let output = window_output(gl);
+            if self.output != output
+                && let Some(target) = self.target.take()
+            {
+                target.destroy(gl);
+            }
+            self.output = output;
+            self.slot.set_output(output);
+        }
         if std::mem::replace(&mut self.debug_checked, true) {
             return;
         }
         let version = unsafe { gl.get_parameter_string(glow::VERSION) };
         let vendor = unsafe { gl.get_parameter_string(glow::VENDOR) };
         let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
-        self.output = window_output(gl);
-        self.slot.set_output(self.output);
         tracing::info!(%version, %vendor, %renderer, output=?self.output, "window OpenGL context");
         if std::env::var_os("JELLYBRIDGE_GL_DEBUG").is_some() && gl.supports_debug() {
             let was_enabled = unsafe { gl.is_enabled(glow::DEBUG_OUTPUT) };
@@ -363,6 +373,10 @@ impl RenderHost {
     /// `viewport`. Must run with the window's GL context current.
     pub fn draw(&mut self, gl: &glow::Context, viewport: VideoViewport) -> Result<(), RenderError> {
         self.inspect_window(gl);
+        let compact = software_gl() && viewport.width <= 1920 && viewport.height <= 1080;
+        if self.slot.set_compact(compact) {
+            let _ = self.player.send(PlayerCommand::ViewportChanged);
+        }
         if !self.ensure_mpv()? {
             return Ok(());
         }
@@ -884,7 +898,7 @@ impl RawRenderContext {
             )
         };
         let redraw = info.flags & sys::RENDER_FRAME_INFO_REDRAW != 0;
-        (status >= 0 && !redraw && info.target_time > 0).then_some(info.target_time)
+        (status >= 0 && !redraw && info.target_time > 0).then_some(self.api.to_ns(info.target_time))
     }
 
     /// Asks the wake thread for a redraw at `at`. A repaint requested from

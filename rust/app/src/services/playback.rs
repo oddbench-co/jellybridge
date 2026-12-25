@@ -115,6 +115,10 @@ pub struct PreparedSubtitle {
 }
 
 impl PreparedPlayback {
+    pub fn health(&self) -> super::proxy::StreamHealth {
+        self.proxy.health.clone()
+    }
+
     pub async fn shutdown(self) {
         self.proxy.shutdown().await;
         if let Some(stop) = self.stop_transcode
@@ -387,6 +391,7 @@ impl PreparedPlayback {
     pub async fn switch_to_sdr(
         &mut self,
         config: &PlaybackConfig,
+        decoded: Source,
         audio: Option<i64>,
         subtitle: Option<i64>,
     ) -> Result<(), PlaybackError> {
@@ -424,7 +429,7 @@ impl PreparedPlayback {
         // A server that missed Dolby Vision cannot safely transcode IPTPQc2.
         if !source
             .video()
-            .is_some_and(|s| s.color.server_can_map(self.source))
+            .is_some_and(|s| s.color.server_can_map(decoded))
         {
             return Err(PlaybackError::NoSdrTranscode);
         }

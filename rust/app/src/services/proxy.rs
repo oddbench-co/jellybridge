@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use futures_util::{StreamExt, TryStreamExt};
 use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
@@ -68,7 +69,30 @@ pub struct PlaybackOrigin {
     pub headers: reqwest::header::HeaderMap,
 }
 
+/// Remember the first upstream failure before mpv collapses HTTP and
+/// decoder errors into an END_FILE. This belongs to one source session.
+#[derive(Clone, Debug, Default)]
+pub struct StreamHealth(Arc<AtomicU16>);
+
+impl StreamHealth {
+    fn record(&self, status: Option<StatusCode>) {
+        let code = status.map_or(1, |s| s.as_u16());
+        let _ = self
+            .0
+            .compare_exchange(0, code, Ordering::Release, Ordering::Relaxed);
+    }
+
+    pub fn failure(&self) -> Option<super::color::Failure> {
+        match self.0.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(super::color::Failure::Network),
+            code => Some(super::color::Failure::Http(code)),
+        }
+    }
+}
+
 pub struct ProxySession {
+    pub health: StreamHealth,
     local_url: Url,
     cancel: CancellationToken,
     task: JoinHandle<()>,
@@ -87,6 +111,7 @@ impl ProxySession {
 
 #[derive(Clone)]
 struct ProxyState {
+    health: StreamHealth,
     client: reqwest::Client,
     origin: PlaybackOrigin,
     secret_path: Arc<str>,
@@ -216,7 +241,9 @@ async fn start(
     let address = listener.local_addr().map_err(ProxyError::Listener)?;
     let secret_path: Arc<str> = format!("/play/{}", random_hex_256()?).into();
     let cancel = CancellationToken::new();
+    let health = StreamHealth::default();
     let state = ProxyState {
+        health: health.clone(),
         client,
         origin,
         secret_path: secret_path.clone(),
@@ -254,6 +281,7 @@ async fn start(
     let local_url = Url::parse(&format!("http://{address}{secret_path}{suffix}"))
         .expect("loopback proxy URL is valid");
     Ok(ProxySession {
+        health,
         local_url,
         cancel,
         task,
@@ -319,6 +347,7 @@ async fn handle_request(
     match fetch_upstream(request.method(), request.headers(), &state, permit).await {
         Ok(response) => Ok(response),
         Err(error) => {
+            state.health.record(None);
             tracing::warn!(error = %error, "playback proxy request rejected");
             let status = match error {
                 ProxyError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
@@ -378,6 +407,9 @@ async fn fetch_upstream(
 
         let status =
             StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        if !status.is_success() {
+            state.health.record(Some(status));
+        }
         let mut result = Response::builder().status(status);
         for name in FORWARDED_RESPONSE_HEADERS {
             if let Some(value) = response.headers().get(name) {
@@ -390,8 +422,10 @@ async fn fetch_upstream(
         }
 
         let cancel = state.cancel.clone();
+        let health = state.health.clone();
         let stream = response
             .bytes_stream()
+            .inspect_err(move |_| health.record(None))
             .take_until(cancel.cancelled_owned())
             .map(move |item| {
                 let _permit = &permit;
@@ -466,6 +500,20 @@ pub fn strict_client() -> Result<reqwest::Client, reqwest::Error> {
 mod tests {
     use super::*;
     use hyper::header::AUTHORIZATION;
+
+    #[test]
+    fn a_proxy_retains_the_original_failure_across_local_retries() {
+        use crate::services::color::Failure;
+        let health = StreamHealth::default();
+        let observer = health.clone();
+        assert_eq!(observer.failure(), None);
+        health.record(Some(StatusCode::FORBIDDEN));
+        health.record(None);
+        assert_eq!(observer.failure(), Some(Failure::Http(403)));
+        let next = StreamHealth::default();
+        next.record(None);
+        assert_eq!(next.failure(), Some(Failure::Network));
+    }
 
     #[test]
     fn hls_proxy_only_passes_numeric_segments_and_rebuilds_origin_urls() {

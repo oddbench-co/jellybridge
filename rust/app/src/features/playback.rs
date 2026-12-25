@@ -362,6 +362,7 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                     let command = PlayerCommand::Load {
                         uri: prepared.local_url.clone(),
                         source: prepared.source,
+                        health: prepared.health(),
                         checked,
                         start_seconds: initial_position,
                         subtitles: Vec::new(),
@@ -392,9 +393,13 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                         Ok(Err(failure)) => failure,
                         Err(_) => Failure::Stream,
                     };
-                    if failure == Failure::LocalColor && prepared.source != Source::ServerSdr {
+                    if let Failure::LocalColor(decoded) = failure
+                        && prepared.source != Source::ServerSdr
+                        && prepared.health().failure().is_none()
+                    {
                         let attempt = prepared.switch_to_sdr(
                             &config,
+                            decoded,
                             audio_source_index,
                             subtitle_source_index,
                         );

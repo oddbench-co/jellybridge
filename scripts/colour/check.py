@@ -58,6 +58,17 @@ class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path)
         fault = self.server.fault
+        if path.path == "/Videos/fallback/stream" and (
+                fault in ("disconnect", "invalid", "dv404")
+                or (fault == "retry403" and self.server.hits["fallback", "stream"])):
+            self.server.hits["fallback", "stream"] += 1
+            self.server.hits["fallback", "fault"] += 1
+            if fault == "disconnect":
+                self.close_connection = True
+                return
+            if fault == "invalid":
+                return self.reply(b"invalid video", "video/x-matroska")
+            return self.send_error(int(fault[-3:]))
         if fault and (path.path, fault) in (
                 ("/Videos/fallback/stream", "dv403"), ("/Videos/fallback/stream", "hdr503"),
                 ("/Users/Me", "policy503"), ("/System/Configuration/Encoding", "config403"),
@@ -80,12 +91,17 @@ class Origin(BaseHTTPRequestHandler):
             return self.reply(b'{"Items":[]}')
         for item, data in self.server.fixtures.items():
             stream = dict(Index=0, Type="Video", Codec="hevc", BitDepth=10, Width=256, Height=128)
-            if item == "fallback" and fault in ("hdr503", "stale"):
+            if item == "fallback" and fault in ("hdr503", "stale", "knownsdr"):
                 stream.update(VideoRange="HDR", VideoRangeType="HDR10")
             elif item in ("dv", "broken", "fallback", "unsafe", "denied", "disabled"):
                 stream.update(VideoRange="HDR", VideoRangeType="DOVI", DvProfile=5,
                               DvBlSignalCompatibilityId=0, RpuPresentFlag=1, BlPresentFlag=1,
                               ElPresentFlag=0)
+                if fault == "mistag":
+                    stream.update(VideoRangeType="DOVIWithHDR10", DvProfile=8,
+                                  DvBlSignalCompatibilityId=1)
+                if fault == "norpu" and self.server.hits[item, "info"]:
+                    del stream["RpuPresentFlag"]
             elif item == "hdr":
                 stream.update(VideoRange="HDR", VideoRangeType="HDR10",
                               ColorTransfer="smpte2084", ColorPrimaries="bt2020", ColorSpace="bt2020nc")
@@ -170,7 +186,8 @@ def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
         server.fixtures = {item: (work / f"{kind}.mkv").read_bytes() for item, kind in items.items()}
         if "fallback" in items:
             server.segments = segments or fallback_segments(work)
-            if fault not in ("dv403", "hdr503", "damaged"):
+            if fault not in ("dv403", "hdr503", "damaged", "dv404", "retry403",
+                              "disconnect", "invalid", "knownsdr"):
                 env["VK_DRIVER_FILES"] = env["VK_ICD_FILENAMES"] = str(work / "absent.json")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -313,6 +330,48 @@ def verify_failures(work, binary, env, hwdec):
             bars = first["frames"][-1] if first["frames"] else None
             errors.append(f"{fault}: expected refusal before playback, RGB={bars}")
         for row in (results if fault == "stop503" else [recovery]):
+            if row["error"] or row["loads"] != 1 or len(row["frames"]) < 4 or any(
+                    colours("sdr", signals.order("sdr", bars)) for bars in row["frames"][-3:]):
+                errors.append(f"{fault}: failed SDR playback for {row['id']}")
+    # Even plausible H.264 SDR must have actual decoded colour information.
+    subprocess.run(["ffmpeg", "-v", "error", "-i", "fallback.ts", "-c", "copy", "-bsf:v",
+                    "h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2",
+                    "unknown.ts"], cwd=work, timeout=15, check=True)
+    unknown = {"fallback": (work / "unknown.ts").read_bytes()}
+    # When a failing video filter leaves playable audio, mpv can restart
+    # without a video track instead of reporting MPV_ERROR_NOTHING_TO_PLAY.
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                    "-t", "1", "-c:a", "aac", "silent.m4a"], cwd=work, timeout=15, check=True)
+    for kind in ("dv", "broken"):
+        fault = f"{kind}-audio"
+        subprocess.run(["mkvmerge", "-q", "-o", f"{fault}.mkv", f"{kind}.mkv", "silent.m4a"],
+                       cwd=work, timeout=15, check=True)
+    for fault in ("mistag", "norpu", "dv404", "disconnect", "invalid", "retry403",
+                  "knownsdr", "unknown", "dv-audio", "broken-audio"):
+        kind = fault if fault.endswith("-audio") else "sdr" if fault == "knownsdr" else "dv"
+        items = {"fallback": kind, "recovery": "sdr"}
+        rendition = {"unknown": unknown, "dv-audio": segments}.get(fault, wrong)
+        results, hits = play(work, binary, env, items, hwdec, fault=fault, segments=rendition)
+        if [r["id"] for r in results] != list(items):
+            raise SystemExit(f"{fault}: missing results")
+        first, recovery = results
+        info, streams, playlist, stop, policy = (
+            hits["fallback", key] for key in ("info", "stream", "playlist", "stop", "policy"))
+        print(f"{fault}: info={info} streams={streams} playlist={playlist} stop={stop} "
+              f"policy={policy} loads={first['loads']} frames={len(first['frames'])} error={first['error']}")
+        negotiated = fault in ("mistag", "norpu", "unknown", "dv-audio")
+        should_play = fault in ("knownsdr", "dv-audio")
+        if (info != 1 + negotiated or not 1 <= streams <= 3 or policy != int(negotiated)
+                or playlist != int(fault in ("unknown", "dv-audio")) or stop != playlist):
+            errors.append(f"{fault}: unexpected negotiation, retries or cleanup")
+        if fault == "retry403" and streams != 2:
+            errors.append(f"{fault}: did not exercise the second local load")
+        expected = {"dv404": "HTTP 404", "retry403": "HTTP 403", "disconnect": "connection"}
+        if fault in expected and expected[fault] not in (first["error"] or ""):
+            errors.append(f"{fault}: missing transport diagnostic")
+        if not should_play and (first["loads"] or first["frames"] or not first["error"]):
+            errors.append(f"{fault}: expected refusal before playback")
+        for row in (results if should_play else [recovery]):
             if row["error"] or row["loads"] != 1 or len(row["frames"]) < 4 or any(
                     colours("sdr", signals.order("sdr", bars)) for bars in row["frames"][-3:]):
                 errors.append(f"{fault}: failed SDR playback for {row['id']}")

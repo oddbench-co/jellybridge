@@ -22,6 +22,7 @@ use super::color::{Failure, Frame, Output, Route, Source};
 use super::libmpv::{
     self, END_FILE_REASON_EOF, END_FILE_REASON_ERROR, Event, Mpv, Value, mpv_handle,
 };
+use super::proxy::StreamHealth;
 
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -31,9 +32,11 @@ pub enum PlayerCommand {
     /// moment playback is asked for, so the ~70 ms library load overlaps the
     /// server round trips instead of following them. A no-op once built.
     Prepare,
+    ViewportChanged,
     Load {
         uri: String,
         source: Source,
+        health: StreamHealth,
         checked: tokio::sync::oneshot::Sender<Result<(), Failure>>,
         start_seconds: f64,
         subtitles: Vec<PlayerSubtitleFile>,
@@ -221,7 +224,8 @@ struct SlotInner {
     idle: AtomicBool,
     // Zero until the decoder and filter output for an entry are verified.
     visible_entry: AtomicI64,
-    output: std::sync::OnceLock<Output>,
+    output: Mutex<Output>,
+    compact: AtomicBool,
 }
 
 #[derive(Default)]
@@ -284,11 +288,19 @@ impl RenderClientSlot {
     }
 
     pub fn set_output(&self, output: Output) {
-        self.0.output.get_or_init(|| output);
+        *self.0.output.lock().unwrap_or_else(|e| e.into_inner()) = output;
+    }
+
+    pub fn set_compact(&self, compact: bool) -> bool {
+        self.0.compact.swap(compact, Ordering::AcqRel) != compact
+    }
+
+    fn compact(&self) -> bool {
+        self.0.compact.load(Ordering::Acquire)
     }
 
     fn output(&self) -> Output {
-        self.0.output.get().copied().unwrap_or_default()
+        *self.0.output.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn set_idle(&self, idle: bool) {
@@ -522,6 +534,9 @@ fn worker_main(
             }
             Err(error) => {
                 tracing::error!(%error, "could not start libmpv");
+                if let PlayerCommand::Load { checked, .. } = command {
+                    let _ = checked.send(Err(Failure::Startup(error.to_string())));
+                }
                 slot.publish(ClientState::Failed(error.to_string()));
                 event_sink(PlayerEvent::Error(format!(
                     "The player could not start: {error}"
@@ -543,9 +558,31 @@ fn mpv_handle_of(mpv: &Mpv) -> NonNull<mpv_handle> {
     NonNull::new(mpv.handle()).expect("a created mpv handle is never null")
 }
 
+struct ActiveVideo {
+    source: Source,
+    route: Route,
+    software: bool,
+    output: Output,
+    compact: bool,
+}
+
+impl ActiveVideo {
+    fn resize(&mut self, mpv: &Mpv, compact: bool) {
+        if self.route.reshape() && self.output != Output::Hdr10 && self.compact != compact {
+            let filter = Route::filter(self.output, compact);
+            match mpv.command(&["vf", "set", &filter]) {
+                Ok(()) => self.compact = compact,
+                Err(error) => tracing::warn!(%error, "could not resize the Dolby Vision filter"),
+            }
+        }
+    }
+}
+
 struct PendingLoad {
     uri: String,
     source: Source,
+    health: StreamHealth,
+    compact: bool,
     route: Route,
     software: bool,
     output: Output,
@@ -560,15 +597,29 @@ struct PendingLoad {
 
 impl PendingLoad {
     fn open(&mut self, mpv: &Mpv) -> Result<(), libmpv::Error> {
-        let options = self.route.options(self.output);
+        let options = self.route.options(self.output, self.compact);
         tracing::info!(source=?self.source, route=?self.route, output=?self.output, "opening video");
-        mpv.command(&["loadfile", &self.uri, "replace", "-1", &options])?;
+        mpv.loadfile(&self.uri, &options)?;
         self.entry = mpv.get_i64("playlist/0/id")?;
         self.deadline = Instant::now() + Duration::from_secs(30);
         Ok(())
     }
 
+    fn ended(&self, error: i32) -> Result<Route, Failure> {
+        if let Some(failure) = self.health.failure() {
+            return Err(failure);
+        }
+        // MPV_ERROR_NOTHING_TO_PLAY only on a filtered retry of a decoded
+        // source. Generic demux, VO, AO and open failures are inconclusive.
+        if self.route.reshape() && error == -16 {
+            self.route.unavailable(self.source)
+        } else {
+            Err(Failure::Stream)
+        }
+    }
+
     fn fail(self, mpv: &Mpv, failure: Failure) {
+        let failure = self.health.failure().unwrap_or(failure);
         if let Err(error) = mpv.command(&["stop"]) {
             tracing::warn!(%error, "stopping an unverified stream failed");
         }
@@ -596,7 +647,7 @@ fn worker_loop(
     // mpv has an event or `PlayerSender` wakes it for a command.
     let mut loaded = false;
     let mut current_entry = None;
-    let mut active_color = None;
+    let mut active_color: Option<ActiveVideo> = None;
     let mut paused = false;
     let mut poll_now = false;
     let mut stats = false;
@@ -609,6 +660,11 @@ fn worker_loop(
                     if !loaded && load_state.pending_load.is_none() {
                         exit = WorkerExit::Unloaded;
                         break 'worker;
+                    }
+                }
+                Ok(PlayerCommand::ViewportChanged) => {
+                    if loaded && let Some(video) = &mut active_color {
+                        video.resize(&mpv, slot.compact());
                     }
                 }
                 Ok(PlayerCommand::Stats(enabled)) => {
@@ -673,16 +729,22 @@ fn worker_loop(
                         continue;
                     }
                     let frame = Frame::read(&mpv);
+                    load.source = frame.evidence(load.source);
                     tracing::info!(?frame, route=?load.route, "checking decoded video and renderer");
                     match load
                         .route
                         .verify(load.source, &frame, load.output, load.software)
                     {
                         Ok(Some(next)) => {
+                            if let Some(failure) = load.health.failure() {
+                                load.fail(&mpv, failure);
+                                continue;
+                            }
+                            load.compact = slot.compact();
                             load.route = next;
                             if let Err(error) = load.open(&mpv) {
                                 tracing::warn!(%error, "local colour conversion unavailable");
-                                load.fail(&mpv, Failure::LocalColor);
+                                load.fail(&mpv, Failure::Stream);
                             } else {
                                 load_state.pending_load = Some(load);
                             }
@@ -701,7 +763,15 @@ fn worker_loop(
                         continue;
                     }
                     loaded = true;
-                    active_color = Some((load.route, load.source, load.output, load.software));
+                    let mut video = ActiveVideo {
+                        route: load.route,
+                        source: load.source,
+                        output: load.output,
+                        software: load.software,
+                        compact: load.compact,
+                    };
+                    video.resize(&mpv, slot.compact());
+                    active_color = Some(video);
                     poll_now = true;
                     slot.0.visible_entry.store(load.entry, Ordering::Release);
                     let _ = load.checked.send(Ok(()));
@@ -756,7 +826,11 @@ fn worker_loop(
                 // reports `eof-reached` instead; END_FILE then only means the
                 // file was stopped or replaced (leaving, or the next episode),
                 // which must not read as "ended" -- that starts autoplay.
-                Ok(Event::EndFile(reason, entry)) => {
+                Ok(Event::EndFile {
+                    reason,
+                    error,
+                    entry,
+                }) => {
                     if let Some(mut load) = load_state.pending_load.take() {
                         if load.entry != entry {
                             load_state.pending_load = Some(load);
@@ -764,14 +838,15 @@ fn worker_loop(
                         }
                         // A missing lavfi filter, failed Vulkan init or a
                         // decoder that lost all RPUs can end before restart.
-                        match load.route.unavailable(load.source) {
+                        tracing::info!(reason, error, route=?load.route, "unverified stream ended");
+                        match load.ended(error) {
                             Ok(next) => {
                                 load.route = next;
                                 if load.open(&mpv).is_ok() {
                                     load_state.pending_load = Some(load);
                                     continue;
                                 }
-                                let _ = load.checked.send(Err(Failure::LocalColor));
+                                let _ = load.checked.send(Err(Failure::Stream));
                             }
                             Err(error) => {
                                 let _ = load.checked.send(Err(error));
@@ -806,6 +881,7 @@ fn worker_loop(
                         continue;
                     }
                     tracing::info!("libmpv reached the end of the media");
+                    log_frame_drops(&mpv);
                     event_sink(PlayerEvent::Ended);
                 }
                 // A seek or decoder reconfiguration must not silently drop
@@ -813,10 +889,16 @@ fn worker_loop(
                 // Teardown events can have no output parameters at all.
                 Ok(Event::VideoReconfig | Event::PlaybackRestart) if loaded => {
                     poll_now = true;
-                    if let Some((route, source, output, software)) = active_color {
+                    if let Some(video) = &active_color {
                         let frame = Frame::read(&mpv);
+                        tracing::debug!(width=?mpv.get_i64("video-out-params/w"), height=?mpv.get_i64("video-out-params/h"), "reconfigured video");
                         if frame.has_output()
-                            && route.verify(source, &frame, output, software) != Ok(None)
+                            && video.route.verify(
+                                video.source,
+                                &frame,
+                                video.output,
+                                video.software,
+                            ) != Ok(None)
                         {
                             slot.0.visible_entry.store(0, Ordering::Release);
                             loaded = false;
@@ -842,12 +924,7 @@ fn worker_loop(
             .is_some_and(|load| Instant::now() >= load.deadline)
             && let Some(load) = load_state.pending_load.take()
         {
-            let failure = match load.source {
-                Source::ServerSdr => Failure::UnsafeServer,
-                Source::Auto if load.route == Route::Direct => Failure::Stream,
-                _ => Failure::LocalColor,
-            };
-            load.fail(&mpv, failure);
+            load.fail(&mpv, Failure::Timeout);
         }
         if loaded && (poll_now || (!paused && Instant::now() >= next_progress_poll)) {
             poll_now = false;
@@ -922,7 +999,7 @@ fn apply_command(
 ) -> Result<(), libmpv::Error> {
     let pending_load = &mut state.pending_load;
     match command {
-        PlayerCommand::Prepare | PlayerCommand::Stats(_) => Ok(()),
+        PlayerCommand::Prepare | PlayerCommand::Stats(_) | PlayerCommand::ViewportChanged => Ok(()),
         PlayerCommand::Configure(options) => {
             for (name, value) in options {
                 if let Err(error) = mpv.set_property(name, Value::Str(&value)) {
@@ -934,6 +1011,7 @@ fn apply_command(
         PlayerCommand::Load {
             uri,
             source,
+            health,
             checked,
             start_seconds,
             subtitles,
@@ -949,10 +1027,12 @@ fn apply_command(
             let mut load = PendingLoad {
                 uri,
                 source,
+                health,
+                compact: slot.compact(),
                 checked,
                 software,
                 output: slot.output(),
-                route: Route::first(source, software),
+                route: Route::first(source),
                 entry: -1,
                 deadline: Instant::now(),
                 start_seconds,

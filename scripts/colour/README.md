@@ -50,6 +50,14 @@ allowed and checks the next SDR item on the same player.
   before playback, cleanup after a failed segment and recovery after a
   failed stop. The stop check proves the client attempted the DELETE.
 
+Additional cases cover a false Profile 8 compatible-base hint, missing RPU
+confirmation at renegotiation, a 404, a dropped connection, invalid media,
+and a 403 on the second static request. An SDR movie with a stale HDR10
+hint must play directly. H.264 with unknown colour tags must be refused
+even when the rendered output looks like SDR. Fixtures with silent AAC
+exercise video-filter failure while the audio track can still play. Only
+the file with verified raw metadata may proceed to the SDR rendition.
+
 ## What runs
 
 The runner adds a test module to a temporary copy of the binary crate under

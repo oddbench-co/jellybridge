@@ -46,10 +46,11 @@ impl Metadata {
             .video_range_type
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("dovi"))
-            && self.rpu_present_flag != Some(0);
+            && self.rpu_present_flag == Some(1)
+            && self.dv_profile == Some(5)
+            && self.dv_bl_signal_compatibility_id.unwrap_or(0) == 0;
         match original {
-            Source::Auto
-            | Source::DolbyVision {
+            Source::DolbyVision {
                 compatible_base: false,
             } => dovi,
             Source::Hdr
@@ -64,7 +65,7 @@ impl Metadata {
                         }
                 )
             }
-            Source::ServerSdr => false,
+            Source::Auto | Source::ServerSdr => false,
         }
     }
 
@@ -121,6 +122,7 @@ pub enum Output {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Direct,
+    ProbeSoftware,
     ReshapeCopy,
     ReshapeSoftware,
     CompatibleBase,
@@ -141,6 +143,7 @@ pub struct Frame {
     codec: String,
     pixel_format: String,
     has_video: bool,
+    legacy: bool,
 }
 
 impl Frame {
@@ -164,6 +167,7 @@ impl Frame {
                 .get_string("video-dec-params/hw-pixelformat")
                 .unwrap_or_else(|_| property("video-dec-params/pixelformat")),
             has_video: mpv.get_i64("vid").is_ok(),
+            legacy: mpv.client_minor() < 3,
         }
     }
 
@@ -173,6 +177,36 @@ impl Frame {
 
     fn dovi(&self) -> bool {
         self.matrix == "dolbyvision"
+    }
+
+    // Keep this evidence for the entire item. In particular a failed filter
+    // can end the next playlist entry without reporting any video properties.
+    pub fn evidence(&self, hint: Source) -> Source {
+        match hint {
+            Source::ServerSdr
+            | Source::DolbyVision {
+                compatible_base: false,
+            } => hint,
+            _ if self.profile == Some(5) => Source::DolbyVision {
+                compatible_base: false,
+            },
+            _ if self.dovi()
+                || self.out_matrix == "dolbyvision"
+                || self.profile.is_some_and(|p| p > 0) =>
+            {
+                Source::DolbyVision {
+                    compatible_base: matches!(self.profile, Some(7 | 8))
+                        && matches!(
+                            hint,
+                            Source::DolbyVision {
+                                compatible_base: true
+                            }
+                        ),
+                }
+            }
+            Source::Auto if matches!(self.transfer.as_str(), "pq" | "hlg") => Source::Hdr,
+            _ => hint,
+        }
     }
 
     fn output_matches(&self, output: Output) -> bool {
@@ -192,18 +226,47 @@ impl Frame {
 }
 
 impl Route {
-    pub fn first(source: Source, software: bool) -> Self {
-        match source {
-            Source::Auto | Source::Hdr => Self::Direct,
-            Source::DolbyVision { .. } if software => Self::ReshapeSoftware,
-            Source::DolbyVision { .. } => Self::ReshapeCopy,
-            Source::ServerSdr => Self::Server,
+    pub fn first(source: Source) -> Self {
+        // Inspect one paused unfiltered frame even with a Dolby Vision hint.
+        // Otherwise failed Vulkan init hides missing RPUs or a stale hint.
+        if source == Source::ServerSdr {
+            Self::Server
+        } else {
+            Self::Direct
         }
     }
 
-    /// Scoped to one playlist entry by loadfile. No colour or hardware
-    /// override survives into the next episode. Keep source resolution.
-    pub fn options(self, output: Output) -> String {
+    pub fn reshape(self) -> bool {
+        matches!(self, Self::ReshapeCopy | Self::ReshapeSoftware)
+    }
+
+    pub fn filter(output: Output, compact: bool) -> String {
+        let color = match output {
+            Output::Sdr | Output::Limited => {
+                "colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+            }
+            Output::Hdr10 => "colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084",
+        };
+        let format = if output == Output::Limited {
+            "yuv420p"
+        } else {
+            "yuv420p10le"
+        };
+        // With a software GL window the converted frames cross back to
+        // host memory and through a CPU renderer. Scale in libplacebo AFTER
+        // decoding the full source, only when the viewport fits in 1080p.
+        let size = if compact && output != Output::Hdr10 {
+            ":w='min(iw,1920)':h='min(ih,1080)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        } else {
+            ""
+        };
+        format!(
+            "lavfi=[sidedata=mode=select:type=DOVI_METADATA,libplacebo=apply_dolbyvision=1:format={format}:range=tv:{color}{size}]"
+        )
+    }
+
+    /// Scoped to one playlist entry. No colour or hardware override survives.
+    pub fn options(self, output: Output, compact: bool) -> String {
         let mut options = String::from("pause=yes");
         if output == Output::Hdr10 {
             options.push_str(",target-prim=bt.2020,target-trc=pq");
@@ -215,24 +278,10 @@ impl Route {
                 } else {
                     "no"
                 };
-                let color = match output {
-                    Output::Sdr | Output::Limited => {
-                        "colorspace=bt709:color_primaries=bt709:color_trc=bt709"
-                    }
-                    Output::Hdr10 => {
-                        "colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084"
-                    }
-                };
-                let format = if output == Output::Limited {
-                    "yuv420p"
-                } else {
-                    "yuv420p10le"
-                };
-                // The inner [] quote lavfi, the outer [] keep the graph's
-                // comma inside the loadfile option. Never feed an unreshaped
-                // Profile 5 frame through if a later RPU is missing.
-                options.push_str(&format!(",hwdec={hwdec},vf=[lavfi=[sidedata=mode=select:type=DOVI_METADATA,libplacebo=apply_dolbyvision=1:format={format}:range=tv:{color}]]"));
+                let filter = Self::filter(output, compact);
+                options.push_str(&format!(",hwdec={hwdec},vf=[{filter}]"));
             }
+            Self::ProbeSoftware => options.push_str(",hwdec=no"),
             Self::CompatibleBase => options.push_str(",vf=format=dolbyvision=no"),
             Self::Direct | Self::Server => {}
         }
@@ -249,8 +298,8 @@ impl Route {
                 },
             ) => Ok(Self::CompatibleBase),
             (Self::Server, _) => Err(Failure::UnsafeServer),
-            (Self::Direct, Source::Auto) => Err(Failure::Stream),
-            _ => Err(Failure::LocalColor),
+            (Self::Direct | Self::ProbeSoftware, _) => Err(Failure::Stream),
+            _ => Err(Failure::LocalColor(source)),
         }
     }
 
@@ -263,51 +312,68 @@ impl Route {
         output: Output,
         software: bool,
     ) -> Result<Option<Self>, Failure> {
+        let source = frame.evidence(source);
         let compatible = matches!(
             source,
             Source::DolbyVision {
                 compatible_base: true
             }
-        ) && frame.profile != Some(5);
-        let fallback = || {
-            if self == Self::ReshapeSoftware && !compatible {
-                Err(Failure::LocalColor)
-            } else {
-                self.unavailable(source).map(Some)
+        );
+        let fallback = || self.unavailable(source).map(Some);
+        if matches!(self, Self::Direct | Self::ProbeSoftware) {
+            if matches!(source, Source::DolbyVision { .. }) {
+                if frame.dovi() {
+                    return Ok(Some(if software || self == Self::ProbeSoftware {
+                        Self::ReshapeSoftware
+                    } else {
+                        Self::ReshapeCopy
+                    }));
+                }
+                if self == Self::Direct && !software && !matches!(frame.decoder.as_str(), "" | "no")
+                {
+                    return Ok(Some(Self::ProbeSoftware));
+                }
+                return if compatible && !matches!(frame.transfer.as_str(), "" | "auto") {
+                    Ok(Some(Self::CompatibleBase))
+                } else {
+                    Err(Failure::MissingMetadata)
+                };
             }
-        };
-        if self == Self::Direct
-            && (frame.dovi()
-                || frame.out_matrix == "dolbyvision"
-                || frame.profile.is_some_and(|p| p > 0))
-        {
-            return Ok(Some(if software {
-                Self::ReshapeSoftware
-            } else {
-                Self::ReshapeCopy
-            }));
+            // E.g. 0.35 can expose a real Profile 5 stream as untagged
+            // Main 10 with guessed BT.601 output, even with the RPU intact.
+            if frame.legacy
+                && frame.codec == "hevc"
+                && matches!(frame.pixel_format.as_str(), "yuv420p10" | "p010")
+                && matches!(frame.matrix.as_str(), "" | "auto")
+                && matches!(frame.transfer.as_str(), "" | "auto")
+            {
+                return Err(Failure::UnknownColor);
+            }
+            if !frame.has_video && source == Source::Auto {
+                return Ok(None); // audio-only item
+            }
         }
-        if matches!(self, Self::Direct | Self::CompatibleBase)
-            && output == Output::Limited
-            && matches!(frame.out_transfer.as_str(), "pq" | "hlg")
+        // With audio, failed filter initialization can leave only an audio
+        // track. The raw entry has already proved the RPU in that case.
+        // A decoded frame with missing metadata is different and unsafe.
+        if self == Self::ReshapeSoftware
+            && !compatible
+            && !frame.dovi()
+            && (frame.has_video || frame.profile.is_some() || !frame.matrix.is_empty())
         {
-            return Err(Failure::LocalColor);
-        }
-        if self == Self::Direct && !frame.has_video && source == Source::Auto {
-            return Ok(None); // audio-only item
+            return Err(Failure::MissingMetadata);
         }
         if !frame.embedded || !frame.has_output() {
             return fallback();
         }
+        if matches!(self, Self::Direct | Self::CompatibleBase)
+            && output == Output::Limited
+            && matches!(frame.transfer.as_str(), "pq" | "hlg")
+        {
+            return Err(Failure::LocalColor(source));
+        }
         match self {
             Self::ReshapeSoftware | Self::ReshapeCopy => {
-                if self == Self::ReshapeSoftware
-                    && frame.profile == Some(5)
-                    && !frame.matrix.is_empty()
-                    && !frame.dovi()
-                {
-                    return Err(Failure::MissingMetadata);
-                }
                 let decoder_ok = matches!(frame.decoder.as_str(), "" | "no")
                     || (self == Self::ReshapeCopy && frame.decoder.ends_with("-copy"));
                 if !decoder_ok || !frame.dovi() || !frame.output_matches(output) {
@@ -331,7 +397,7 @@ impl Route {
                 return fallback();
             }
             Self::Direct
-                if source == Source::Hdr && !matches!(frame.transfer.as_str(), "pq" | "hlg") =>
+                if source == Source::Hdr && matches!(frame.transfer.as_str(), "" | "auto") =>
             {
                 return fallback();
             }
@@ -341,18 +407,28 @@ impl Route {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {
     #[error("The stream could not be played.")]
     Stream,
+    #[error("The player could not start: {0}")]
+    Startup(String),
+    #[error("This version of libmpv could not identify the colour of the 10-bit HEVC stream.")]
+    UnknownColor,
     #[error(
         "Dolby Vision or HDR conversion failed and Jellyfin could not confirm an SDR transcode."
     )]
-    LocalColor,
+    LocalColor(Source),
+    #[error("The server refused or could not serve the stream (HTTP {0}).")]
+    Http(u16),
+    #[error("The connection to the media server failed.")]
+    Network,
+    #[error("Timed out opening the video stream.")]
+    Timeout,
     #[error("Jellyfin did not provide a verified SDR video stream.")]
     UnsafeServer,
     #[error(
-        "The Profile 5 video is missing decoded Dolby Vision metadata and has no safe base layer."
+        "The decoder did not provide the required Dolby Vision metadata or a verified base layer."
     )]
     MissingMetadata,
 }
@@ -429,7 +505,7 @@ mod tests {
         frame.out_matrix = "dolbyvision".into();
         assert_eq!(
             Route::ReshapeSoftware.verify(P5, &frame, Output::Sdr, true),
-            Err(Failure::LocalColor)
+            Err(Failure::LocalColor(P5))
         );
         frame.profile = Some(5);
         frame.matrix = "auto".into();
@@ -439,7 +515,7 @@ mod tests {
         );
         assert_eq!(
             Route::ReshapeSoftware.unavailable(P5),
-            Err(Failure::LocalColor)
+            Err(Failure::LocalColor(P5))
         );
         assert_eq!(
             Route::ReshapeSoftware.unavailable(HDR_BASE),
@@ -447,18 +523,95 @@ mod tests {
         );
         assert_eq!(
             Route::CompatibleBase.unavailable(HDR_BASE),
-            Err(Failure::LocalColor)
+            Err(Failure::LocalColor(HDR_BASE))
         );
+    }
+
+    #[test]
+    fn decoder_evidence_survives_a_filter_failure_and_a_conflicting_base_hint() {
+        let mut frame = mapped();
+        for hint in [Source::Auto, Source::Hdr, HDR_BASE, P5] {
+            let raw = Route::first(hint);
+            assert_eq!(raw, Route::Direct);
+            let source = frame.evidence(hint);
+            assert_eq!(source, P5);
+            assert_eq!(Frame::default().evidence(source), P5);
+            assert_eq!(
+                Route::ReshapeSoftware.verify(source, &Frame::default(), Output::Sdr, true),
+                Err(Failure::LocalColor(P5))
+            );
+            assert_eq!(
+                Route::ReshapeSoftware.unavailable(source),
+                Err(Failure::LocalColor(P5))
+            );
+        }
+        frame.matrix = "auto".into();
+        frame.out_matrix.clear();
+        frame.decoder = "vaapi".into();
+        assert_eq!(
+            Route::Direct.verify(HDR_BASE, &frame, Output::Sdr, false),
+            Ok(Some(Route::ProbeSoftware))
+        );
+        for route in [Route::ProbeSoftware, Route::ReshapeSoftware] {
+            assert_eq!(
+                route.verify(P5, &frame, Output::Sdr, false),
+                Err(Failure::MissingMetadata)
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_hint_is_not_a_colour_failure() {
+        let mut frame = Frame {
+            decoder: "no".into(),
+            profile: None,
+            matrix: "bt.709".into(),
+            transfer: "bt.1886".into(),
+            codec: "hevc".into(),
+            pixel_format: "yuv420p10".into(),
+            ..mapped()
+        };
+        assert_eq!(
+            Route::Direct.verify(Source::Hdr, &frame, Output::Sdr, false),
+            Ok(None)
+        );
+        frame.transfer = "auto".into();
+        frame.matrix = "auto".into();
+        assert_eq!(
+            Route::Direct.verify(Source::Hdr, &frame, Output::Sdr, false),
+            Err(Failure::Stream)
+        );
+        frame.legacy = true;
+        assert_eq!(
+            Route::Direct.verify(Source::Auto, &frame, Output::Sdr, false),
+            Err(Failure::UnknownColor)
+        );
+        assert_eq!(
+            Route::Direct.verify(HDR_BASE, &frame, Output::Sdr, false),
+            Err(Failure::MissingMetadata)
+        );
+    }
+
+    #[test]
+    fn only_a_small_software_viewport_limits_the_converted_sdr_frame() {
+        for route in [Route::ReshapeCopy, Route::ReshapeSoftware] {
+            let small = route.options(Output::Sdr, true);
+            assert!(small.contains("min(iw,1920)") && small.contains("min(ih,1080)"));
+            assert!(small.contains("force_original_aspect_ratio=decrease"));
+            assert!(!route.options(Output::Sdr, false).contains(":w="));
+            assert!(!route.options(Output::Hdr10, true).contains(":w="));
+        }
+        assert_eq!(Route::Direct.options(Output::Sdr, true), "pause=yes");
     }
 
     #[test]
     fn matching_output_is_required_and_only_pq_drawables_get_pq() {
         let mut frame = mapped();
         assert_eq!(Output::default(), Output::Sdr);
-        let sdr = Route::first(P5, true).options(Output::default());
+        let sdr = Route::ReshapeSoftware.options(Output::default(), true);
         assert!(sdr.contains("apply_dolbyvision=1") && sdr.contains("color_trc=bt709"));
         assert!(!sdr.contains("target-trc=pq"));
-        let hdr = Route::first(P5, false).options(Output::Hdr10);
+        let hdr = Route::ReshapeCopy.options(Output::Hdr10, true);
         assert!(hdr.contains("target-trc=pq") && hdr.contains("color_trc=smpte2084"));
         assert_eq!(
             Route::ReshapeCopy.verify(P5, &frame, Output::Hdr10, false),
@@ -479,27 +632,35 @@ mod tests {
                 Ok(None)
             );
             assert!(
-                !Route::first(Source::Hdr, false)
-                    .options(output)
+                !Route::first(Source::Hdr)
+                    .options(output, false)
                     .contains("vf=")
             );
         }
         assert_eq!(
             Route::Direct.verify(Source::Hdr, &frame, Output::Limited, false),
-            Err(Failure::LocalColor)
+            Err(Failure::LocalColor(Source::Hdr))
         );
         assert_eq!(
-            Route::first(Source::Auto, false).options(Output::Sdr),
+            Route::first(Source::Auto).options(Output::Sdr, false),
             "pause=yes"
         );
     }
 
     #[test]
     fn only_a_recognized_source_and_real_sdr_decode_allow_server_fallback() {
-        let mut info: Metadata = serde_json::from_value(json!({"DvProfile":5,"BitDepth":10,
+        let mut info: Metadata =
+            serde_json::from_value(json!({"DvProfile":5,"BitDepth":10,"RpuPresentFlag":1,
             "VideoRange":"HDR","VideoRangeType":"DOVI"}))
-        .unwrap();
+            .unwrap();
         assert!(info.server_can_map(P5));
+        assert!(!info.server_can_map(Source::Auto));
+        info.rpu_present_flag = None;
+        assert!(!info.server_can_map(P5));
+        info.rpu_present_flag = Some(1);
+        info.dv_profile = Some(8);
+        assert!(!info.server_can_map(P5));
+        info.dv_profile = Some(5);
         info.video_range_type = Some("DOVIInvalid".into());
         assert!(!info.server_can_map(P5));
         let mut frame = Frame {

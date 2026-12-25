@@ -90,6 +90,11 @@ EndeavourOS, Windows 10 and Windows 11. The macOS builds are signed and
 notarized by Apple. JellyBridge needs a graphics driver with OpenGL 2.0 or
 newer, which every current driver provides.
 
+The Linux AppImage and tarball require the system Vulkan loader
+(`libvulkan.so.1`) and C++ runtime (`libstdc++.so.6`) to load the bundled
+player, including for SDR. A Vulkan driver for the GPU is a separate
+requirement for local Dolby Vision conversion.
+
 Until the first release is published, build the packages yourself (see
 [Building packages](#building-packages)).
 
@@ -133,13 +138,20 @@ The Linux bundle includes FFmpeg's libplacebo filter to apply Dolby Vision
 metadata while playing. This needs a working Vulkan driver even with software
 decoding. System libmpv builds need the same filter and Dolby Vision decoding
 support. A compatible HDR10, HLG or SDR base layer can play if conversion
-fails. Profile 5 has no such base layer.
+fails. Profile 5 has no such base layer. For software OpenGL windows up to
+1920×1080, the converter fits the picture within 1080p before transferring
+it back to the CPU. The original video still decodes at full resolution.
 
 If local colour handling fails, JellyBridge can request one temporary H.264
 SDR stream from Jellyfin. This requires video transcoding permission, readable
 server tone mapping settings with tone mapping enabled, a recognized HDR
 source and a compatible HLS stream. Playback Info shows when this happens.
-Playback stops with an error if JellyBridge cannot verify a safe route.
+The player checks for decoded Dolby Vision metadata before considering
+a Profile 5 transcode, requires Jellyfin to recognize that profile and its
+RPU, and checks the decoded rendition for 8-bit BT.709 SDR. Playback stops
+if these checks fail. The client cannot verify the server's tone mapping
+algorithm from output tags alone. Stream access errors never request a
+colour transcode.
 
 ## Troubleshooting
 

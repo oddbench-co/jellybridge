@@ -133,7 +133,8 @@ pub struct Api {
     request_event: unsafe extern "C" fn(*mut mpv_handle, c_int, c_int) -> c_int,
     wait_event: unsafe extern "C" fn(*mut mpv_handle, f64) -> *mut mpv_event,
     wakeup: unsafe extern "C" fn(*mut mpv_handle),
-    get_time_ns: unsafe extern "C" fn(*mut mpv_handle) -> i64,
+    get_time: unsafe extern "C" fn(*mut mpv_handle) -> i64,
+    minor: u16,
     pub render_context_create: unsafe extern "C" fn(
         *mut *mut mpv_render_context,
         *mut mpv_handle,
@@ -256,12 +257,13 @@ fn load_failure_message(errors: &[String], bundled_present: bool) -> String {
     let missing_dependency = errors.iter().find_map(|error| {
         let (path, detail) = error.split_once(": ")?;
         let candidate = std::path::Path::new(path).file_name()?.to_str()?;
-        let (missing, _) = detail.split_once(": cannot open shared object file")?;
-        (missing != candidate).then(|| missing.to_owned())
+        let (missing, _) = detail.split_once(": ")?;
+        let name = std::path::Path::new(missing).file_name()?.to_str()?;
+        (name != candidate && name.contains(".so")).then(|| name.to_owned())
     });
     if let Some(library) = missing_dependency {
         return format!(
-            "a system library the video player needs is missing ({library}). \
+            "a system library the video player needs could not be loaded ({library}). \
              Install it with your distribution's package manager, then try again."
         );
     }
@@ -283,8 +285,13 @@ unsafe fn resolve(library: Library) -> Result<Api, libloading::Error> {
             *unsafe { library.get(concat!($name, "\0").as_bytes()) }?
         };
     }
+    let client_api_version: unsafe extern "C" fn() -> std::ffi::c_ulong =
+        symbol!("mpv_client_api_version");
+    // Client API 2.2 (mpv 0.37) changed the render clock from us to ns.
+    // 2.3 (0.38) added the playlist index before loadfile's options.
+    let minor = (unsafe { client_api_version() } & 0xffff) as u16;
     Ok(Api {
-        client_api_version: symbol!("mpv_client_api_version"),
+        client_api_version,
         error_string: symbol!("mpv_error_string"),
         free: symbol!("mpv_free"),
         create: symbol!("mpv_create"),
@@ -299,7 +306,12 @@ unsafe fn resolve(library: Library) -> Result<Api, libloading::Error> {
         request_event: symbol!("mpv_request_event"),
         wait_event: symbol!("mpv_wait_event"),
         wakeup: symbol!("mpv_wakeup"),
-        get_time_ns: symbol!("mpv_get_time_ns"),
+        get_time: if minor < 2 {
+            symbol!("mpv_get_time_us")
+        } else {
+            symbol!("mpv_get_time_ns")
+        },
+        minor,
         render_context_create: symbol!("mpv_render_context_create"),
         render_context_set_update_callback: symbol!("mpv_render_context_set_update_callback"),
         render_context_update: symbol!("mpv_render_context_update"),
@@ -341,6 +353,14 @@ impl Api {
         })
     }
 
+    pub fn to_ns(&self, time: i64) -> i64 {
+        if self.minor < 2 {
+            time.saturating_mul(1000)
+        } else {
+            time
+        }
+    }
+
     /// Interrupts a `wait_event` on `handle`. Callable from any thread.
     ///
     /// # Safety
@@ -354,7 +374,7 @@ impl Api {
     /// # Safety
     /// `handle` must be alive.
     pub unsafe fn time_ns(&self, handle: *mut mpv_handle) -> i64 {
-        unsafe { (self.get_time_ns)(handle) }
+        self.to_ns(unsafe { (self.get_time)(handle) })
     }
 
     /// # Safety
@@ -377,7 +397,11 @@ pub enum Event<'a> {
     StartFile(i64),
     FileLoaded,
     /// `MPV_END_FILE_REASON_*`.
-    EndFile(i32, i64),
+    EndFile {
+        reason: i32,
+        error: i32,
+        entry: i64,
+    },
     PlaybackRestart,
     VideoReconfig,
     PropertyChange {
@@ -429,6 +453,18 @@ impl Mpv {
     /// A second client of the same core (for the render context).
     pub fn create_client(&self, name: &CStr) -> Option<NonNull<mpv_handle>> {
         NonNull::new(unsafe { (self.api.create_client)(self.handle(), name.as_ptr()) })
+    }
+
+    pub fn client_minor(&self) -> u16 {
+        self.api.minor
+    }
+
+    pub fn loadfile(&self, uri: &str, options: &str) -> Result<(), Error> {
+        if self.api.minor >= 3 {
+            self.command(&["loadfile", uri, "replace", "-1", options])
+        } else {
+            self.command(&["loadfile", uri, "replace", options])
+        }
     }
 
     pub fn command(&self, args: &[&str]) -> Result<(), Error> {
@@ -559,7 +595,11 @@ impl Mpv {
             EVENT_PLAYBACK_RESTART => Event::PlaybackRestart,
             EVENT_END_FILE if !event.data.is_null() => {
                 let end = unsafe { &*event.data.cast::<mpv_event_end_file>() };
-                Event::EndFile(end.reason, end.playlist_entry_id)
+                Event::EndFile {
+                    reason: end.reason,
+                    error: end.error,
+                    entry: end.playlist_entry_id,
+                }
             }
             EVENT_PROPERTY_CHANGE if !event.data.is_null() => {
                 let property = unsafe { &*event.data.cast::<mpv_event_property>() };
@@ -612,6 +652,12 @@ mod load_failure_tests {
         ];
         let message = load_failure_message(&errors, false);
         assert!(message.contains("(libva-drm.so.2)"), "{message}");
+    }
+
+    #[test]
+    fn names_a_present_but_unloadable_loader() {
+        let errors = vec!["libmpv.so.2: /tmp/empty/libvulkan.so.1: file too short".to_owned()];
+        assert!(load_failure_message(&errors, false).contains("libvulkan.so.1"));
     }
 
     #[test]
