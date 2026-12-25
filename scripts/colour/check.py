@@ -245,7 +245,7 @@ def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
             probe = subprocess.run([binary, "--exact", "probe::playback_colours", "--nocapture"],
                                    cwd=work, env=env, timeout=90, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
-            if probe.returncode:
+            if probe.returncode or "no final swap from window before render timeout" in probe.stdout:
                 raise SystemExit(probe.stdout)
             for line in probe.stdout.splitlines():
                 if any(label in line for label in ("Offscreen GL:", "libmpv loaded ms=", "checking decoded", "Mapped libmpv:")):

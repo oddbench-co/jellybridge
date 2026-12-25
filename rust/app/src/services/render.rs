@@ -156,6 +156,7 @@ pub struct RenderHost {
     swap_pending: bool,
     /// mpv announced a frame that has not been drawn yet.
     frame_pending: bool,
+    last_frame_timed: bool,
     drain_seen: u64,
     visible_entry: i64,
     output: Output,
@@ -199,6 +200,7 @@ impl RenderHost {
             target: None,
             swap_pending: false,
             frame_pending: false,
+            last_frame_timed: false,
             drain_seen: 0,
             visible_entry: 0,
             output: Output::Sdr,
@@ -358,6 +360,7 @@ impl RenderHost {
         self.swap_pending = false;
         self.frame_pending = false;
         self.visible_entry = 0;
+        self.last_frame_timed = false;
         self.drain_seen = 0;
         // The next `loadfile` must wait for the next context again.
         self.ready.send_replace(false);
@@ -419,8 +422,12 @@ impl RenderHost {
         // film). It is told not to; instead a frame that is not due yet is
         // left pending, the previous one stays on screen, and a repaint is
         // asked for at the moment it is due.
+        let target_ns = self
+            .frame_pending
+            .then(|| mpv.next_frame_target_ns())
+            .flatten();
         let due = self.frame_pending && {
-            match mpv.next_frame_target_ns() {
+            match target_ns {
                 Some(target) => {
                     let wait = target - mpv.time_ns();
                     if wait > 1_500_000 {
@@ -443,6 +450,9 @@ impl RenderHost {
         let first = entry != 0 && entry != self.visible_entry;
         let redraw = resized || due || first;
         if redraw {
+            if self.frame_pending || first {
+                self.last_frame_timed = target_ns.is_some();
+            }
             self.frame_pending = false;
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
@@ -506,13 +516,18 @@ impl RenderHost {
         if first {
             let _ = self.player.send(PlayerCommand::FirstFrame(entry));
         }
+        // report_swap can unblock the VO while it still has another
+        // picture queued. An empty poll immediately after that swap is
+        // inconclusive. libmpv requests an untimed redraw on pause, after
+        // the timed pictures. Wait for that update and its swap. A resize
+        // blit alone cannot complete this handshake.
         if drain != 0 && !self.frame_pending {
-            // Only acknowledge on a subsequent paint, after report_swap
-            // and another poll confirm there is no timed picture left.
-            if self.drain_seen == drain && !redraw {
-                let _ = self.player.send(PlayerCommand::Drained(drain));
-            } else {
+            if redraw || self.drain_seen != drain {
+                // A swap report can itself be required for the VO to
+                // submit that redraw. Never wait for it with a swap due.
                 mpv.redraw_at(std::time::Instant::now());
+            } else if !self.last_frame_timed {
+                let _ = self.player.send(PlayerCommand::Drained(drain));
             }
         }
         self.drain_seen = drain;
