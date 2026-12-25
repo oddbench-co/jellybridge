@@ -38,6 +38,8 @@ type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
+    #[error("Jellyfin returned an unsupported SDR playlist")]
+    InvalidPlaylist,
     #[error("playback proxy only accepts GET and HEAD")]
     MethodNotAllowed,
     #[error("upstream redirect is invalid")]
@@ -90,12 +92,124 @@ struct ProxyState {
     secret_path: Arc<str>,
     cancel: CancellationToken,
     upstream_limit: Arc<Semaphore>,
+    playlist: Option<Arc<Playlist>>,
+}
+
+/// The one HLS shape requested for the SDR fallback. Never pass an upstream
+/// playlist to mpv: even relative references can contain Jellyfin tokens.
+/// Rebuild a VOD playlist from numbers only, and use only the negotiated
+/// origin and query for its segments.
+struct Playlist {
+    body: Bytes,
+    times: Vec<(u64, u64)>,
+}
+
+impl Playlist {
+    fn parse(text: &str) -> Option<Self> {
+        let mut times = Vec::new();
+        let mut duration = None;
+        let mut maximum = 0.0_f64;
+        let mut segments = String::new();
+        let mut lines = text.lines();
+        if lines.next()? != "#EXTM3U" {
+            return None;
+        }
+        for line in lines {
+            if let Some(value) = line.strip_prefix("#EXTINF:") {
+                let seconds = value.split_once(',')?.0.parse::<f64>().ok()?;
+                if !seconds.is_finite()
+                    || seconds <= 0.0
+                    || seconds > 120.0
+                    || duration.replace(seconds).is_some()
+                {
+                    return None;
+                }
+                maximum = maximum.max(seconds);
+            } else if line.starts_with("#EXT-X-KEY:") || line.starts_with("#EXT-X-MAP:") {
+                return None;
+            } else if line == "#EXT-X-ENDLIST" && !times.is_empty() && duration.is_none() {
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:0\n{segments}#EXT-X-ENDLIST\n",
+                    maximum.ceil()
+                );
+                return Some(Self {
+                    body: body.into(),
+                    times,
+                });
+            } else if !line.starts_with('#') && !line.is_empty() {
+                let index = times.len();
+                let (path, query) = line.split_once('?')?;
+                if path != format!("hls1/main/{index}.ts") {
+                    return None;
+                }
+                let mut start = None;
+                let mut length = None;
+                for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                    match key.to_ascii_lowercase().as_str() {
+                        "runtimeticks" => start = value.parse().ok(),
+                        "actualsegmentlengthticks" => length = value.parse().ok(),
+                        _ => {}
+                    }
+                }
+                times.push((start?, length?));
+                segments.push_str(&format!("#EXTINF:{},\n{index}.ts\n", duration.take()?));
+            }
+        }
+        None
+    }
+
+    fn segment(&self, base: &Url, file: &str) -> Option<Url> {
+        let index = file.strip_suffix(".ts")?.parse::<usize>().ok()?;
+        let (start, length) = self.times.get(index)?;
+        let mut url = base.join(&format!("hls1/main/{index}.ts")).ok()?;
+        url.set_query(base.query());
+        url.query_pairs_mut()
+            .append_pair("runtimeTicks", &start.to_string())
+            .append_pair("actualSegmentLengthTicks", &length.to_string());
+        Some(url)
+    }
+}
+
+pub async fn start_sdr_proxy(
+    client: reqwest::Client,
+    origin: PlaybackOrigin,
+) -> Result<ProxySession, ProxyError> {
+    let mut response = client
+        .get(origin.url.clone())
+        .headers(origin.headers.clone())
+        .send()
+        .await
+        .map_err(ProxyError::Upstream)?;
+    if !response.status().is_success() {
+        return Err(ProxyError::InvalidPlaylist);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(ProxyError::Upstream)? {
+        if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+            return Err(ProxyError::InvalidPlaylist);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let playlist = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(Playlist::parse)
+        .ok_or(ProxyError::InvalidPlaylist)?;
+    start(client, origin, Some(Arc::new(playlist))).await
 }
 
 pub async fn start_proxy(
     client: reqwest::Client,
     origin: PlaybackOrigin,
 ) -> Result<ProxySession, ProxyError> {
+    start(client, origin, None).await
+}
+
+async fn start(
+    client: reqwest::Client,
+    origin: PlaybackOrigin,
+    playlist: Option<Arc<Playlist>>,
+) -> Result<ProxySession, ProxyError> {
+    let suffix = if playlist.is_some() { "/main.m3u8" } else { "" };
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .map_err(ProxyError::Listener)?;
@@ -108,6 +222,7 @@ pub async fn start_proxy(
         secret_path: secret_path.clone(),
         cancel: cancel.clone(),
         upstream_limit: Arc::new(Semaphore::new(MAX_ACTIVE_UPSTREAM_STREAMS)),
+        playlist,
     };
     let accept_cancel = cancel.clone();
     let task = tokio::spawn(async move {
@@ -136,8 +251,8 @@ pub async fn start_proxy(
         while connections.join_next().await.is_some() {}
     });
 
-    let local_url =
-        Url::parse(&format!("http://{address}{secret_path}")).expect("loopback proxy URL is valid");
+    let local_url = Url::parse(&format!("http://{address}{secret_path}{suffix}"))
+        .expect("loopback proxy URL is valid");
     Ok(ProxySession {
         local_url,
         cancel,
@@ -147,13 +262,10 @@ pub async fn start_proxy(
 
 async fn handle_request(
     request: Request<Incoming>,
-    state: ProxyState,
+    mut state: ProxyState,
 ) -> Result<Response<ProxyBody>, Infallible> {
     if state.cancel.is_cancelled() {
         return Ok(text_response(StatusCode::GONE, "playback session ended"));
-    }
-    if request.uri().path() != state.secret_path.as_ref() {
-        return Ok(text_response(StatusCode::NOT_FOUND, "not found"));
     }
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return Ok(text_response(
@@ -162,6 +274,36 @@ async fn handle_request(
         ));
     }
 
+    if let Some(playlist) = &state.playlist {
+        let Some(file) = request
+            .uri()
+            .path()
+            .strip_prefix(state.secret_path.as_ref())
+            .and_then(|path| path.strip_prefix('/'))
+        else {
+            return Ok(text_response(StatusCode::NOT_FOUND, "not found"));
+        };
+        if file == "main.m3u8" {
+            let body = if request.method() == Method::HEAD {
+                empty_body()
+            } else {
+                Full::new(playlist.body.clone())
+                    .map_err(|never| -> BoxError { match never {} })
+                    .boxed_unsync()
+            };
+            return Ok(Response::builder()
+                .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                .header(CONTENT_LENGTH, playlist.body.len())
+                .body(body)
+                .expect("valid playlist response"));
+        }
+        let Some(url) = playlist.segment(&state.origin.url, file) else {
+            return Ok(text_response(StatusCode::NOT_FOUND, "not found"));
+        };
+        state.origin.url = url;
+    } else if request.uri().path() != state.secret_path.as_ref() {
+        return Ok(text_response(StatusCode::NOT_FOUND, "not found"));
+    }
     let permit = tokio::select! {
         _ = state.cancel.cancelled() => {
             return Ok(text_response(StatusCode::GONE, "playback session ended"));
@@ -324,6 +466,31 @@ pub fn strict_client() -> Result<reqwest::Client, reqwest::Error> {
 mod tests {
     use super::*;
     use hyper::header::AUTHORIZATION;
+
+    #[test]
+    fn hls_proxy_only_passes_numeric_segments_and_rebuilds_origin_urls() {
+        let vod = "#EXTM3U\n#EXTINF:4.5,fixture\nhls1/main/0.ts?api_key=fixture&runtimeTicks=0&actualSegmentLengthTicks=45000000\n#EXT-X-ENDLIST\n";
+        let playlist = Playlist::parse(vod).unwrap();
+        let body = std::str::from_utf8(&playlist.body).unwrap();
+        assert!(!body.contains("fixture"));
+        assert!(body.contains("#EXTINF:4.5,\n0.ts\n"));
+        let base =
+            Url::parse("https://example.test/videos/item/main.m3u8?VideoCodec=h264").unwrap();
+        assert_eq!(
+            playlist.segment(&base, "0.ts").unwrap().as_str(),
+            "https://example.test/videos/item/hls1/main/0.ts?VideoCodec=h264&runtimeTicks=0&actualSegmentLengthTicks=45000000"
+        );
+        assert!(playlist.segment(&base, "1.ts").is_none());
+        for malformed in [
+            vod.replace("hls1", "https://other.test/hls1"),
+            vod.replace("4.5", "NaN"),
+            vod.replace("0.ts", "1.ts"),
+            vod.replace("#EXT-X-ENDLIST", ""),
+            vod.replace("#EXTINF", "#EXT-X-KEY:METHOD=AES-128\n#EXTINF"),
+        ] {
+            assert!(Playlist::parse(&malformed).is_none());
+        }
+    }
 
     async fn test_upstream() -> (SocketAddr, JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

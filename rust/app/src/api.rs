@@ -1344,9 +1344,11 @@ impl<'a> PlaybackReportBody<'a> {
             position_ticks: position_ticks(position_seconds),
             is_paused: Some(paused),
             can_seek: Some(true),
-            // The proxy hands mpv the untranscoded source, so every session is
-            // a direct play as far as the server is concerned.
-            play_method: Some("DirectPlay"),
+            play_method: Some(if target.transcoding {
+                "Transcode"
+            } else {
+                "DirectPlay"
+            }),
             event_name,
         }
     }
@@ -2700,6 +2702,7 @@ mod tests {
     #[test]
     fn playback_reports_serialize_to_the_field_names_jellyfin_expects() {
         let target = ReportTarget {
+            transcoding: false,
             item_id: "item-1".into(),
             media_source_id: "source-1".into(),
             play_session_id: Some("session-1".into()),
@@ -2743,6 +2746,7 @@ mod tests {
     #[test]
     fn a_missing_play_session_id_is_omitted_rather_than_sent_as_null() {
         let target = ReportTarget {
+            transcoding: false,
             item_id: "item-1".into(),
             media_source_id: "source-1".into(),
             play_session_id: None,
@@ -2750,5 +2754,11 @@ mod tests {
         let body = serde_json::to_value(PlaybackReportBody::playing(&target, 1.0, false, None))
             .expect("serialize");
         assert!(body.get("PlaySessionId").is_none());
+        let transcode = ReportTarget {
+            transcoding: true,
+            ..target
+        };
+        let body = PlaybackReportBody::playing(&transcode, 1.0, false, None);
+        assert_eq!(body.play_method, Some("Transcode"));
     }
 }

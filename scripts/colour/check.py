@@ -57,13 +57,20 @@ class Origin(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path)
+        if path.path == "/Users/Me":
+            allowed = self.server.current in ("disabled", "fallback", "unsafe")
+            self.server.hits[self.server.current, "policy"] += 1
+            return self.reply(json.dumps({"Policy": {"EnableVideoPlaybackTranscoding": allowed}}).encode())
+        if path.path == "/System/Configuration/Encoding":
+            enabled = self.server.current != "disabled"
+            return self.reply(json.dumps({"EnableTonemapping": enabled}).encode())
         if path.path.startswith("/Sessions/Playing"):
             return self.reply(b"{}")
         if path.path.startswith("/MediaSegments/") or path.path.endswith("/Similar"):
             return self.reply(b'{"Items":[]}')
         for item, data in self.server.fixtures.items():
             stream = dict(Index=0, Type="Video", Codec="hevc", BitDepth=10, Width=256, Height=128)
-            if item in ("dv", "broken"):
+            if item in ("dv", "broken", "fallback", "unsafe", "denied", "disabled"):
                 stream.update(VideoRange="HDR", VideoRangeType="DOVI", DvProfile=5,
                               DvBlSignalCompatibilityId=0, RpuPresentFlag=1, BlPresentFlag=1,
                               ElPresentFlag=0)
@@ -76,9 +83,32 @@ class Origin(BaseHTTPRequestHandler):
                 return self.reply(json.dumps(dict(Id=item, Type="Movie", Name=item,
                                                   MediaStreams=[stream])).encode())
             if path.path == f"/Items/{item}/PlaybackInfo":
+                self.server.current = item
                 self.server.hits[item, "info"] += 1
                 source = dict(Id=item, Container="mkv", SupportsDirectPlay=True, MediaStreams=[stream])
-                return self.reply(json.dumps(dict(MediaSources=[source])).encode())
+                if self.server.hits[item, "info"] == 2 and item in ("fallback", "unsafe"):
+                    body = self.post
+                    if (body.get("MediaSourceId") != item or body.get("EnableDirectPlay") is not False
+                            or body.get("EnableDirectStream") is not False
+                            or body.get("AllowVideoStreamCopy") is not False
+                            or body["DeviceProfile"]["TranscodingProfiles"][0]["VideoCodec"] != "h264"):
+                        self.server.unexpected.append("unsafe transcode request")
+                    url = (f"/videos/{item}/master.m3u8?MediaSourceId={item}&VideoCodec=h264"
+                           "&allowVideoStreamCopy=false&SegmentContainer=ts&api_key=fixture")
+                    source.update(SupportsDirectPlay=False, SupportsTranscoding=True, TranscodingUrl=url)
+                return self.reply(json.dumps(dict(MediaSources=[source], PlaySessionId=f"play-{item}")).encode())
+            if item in ("fallback", "unsafe") and path.path.startswith(f"/Videos/{item}/"):
+                if not path.path.endswith("/stream"):
+                    if ("api_key" in path.query or "fixture" not in self.headers.get("Authorization", "")):
+                        self.server.unexpected.append("invalid playlist authentication")
+                    if path.path.endswith("/main.m3u8"):
+                        self.server.hits[item, "playlist"] += 1
+                        return self.reply(b"#EXTM3U\n#EXTINF:1.0, nodesc\nhls1/main/0.ts?api_key=fixture"
+                                          b"&runtimeTicks=0&actualSegmentLengthTicks=10000000\n#EXT-X-ENDLIST\n",
+                                          "application/vnd.apple.mpegurl")
+                    if path.path.endswith("/hls1/main/0.ts"):
+                        self.server.hits[item, "segment"] += 1
+                        return self.reply(self.server.segments[item], "video/mp2t")
             if path.path == f"/Videos/{item}/stream" and parse_qs(path.query) == {
                     "static": ["true"], "mediaSourceId": [item]}:
                 self.server.hits[item, "stream"] += 1
@@ -86,27 +116,53 @@ class Origin(BaseHTTPRequestHandler):
         self.server.unexpected.append(self.path)
         self.send_error(404)
 
+    def do_DELETE(self):
+        path = urlsplit(self.path)
+        query = parse_qs(path.query)
+        for item in ("fallback", "unsafe"):
+            if (path.path == "/Videos/ActiveEncodings" and query.get("deviceId")
+                    and query.get("playSessionId") == [f"play-{item}"]
+                    and "fixture" in self.headers.get("Authorization", "")):
+                self.server.hits[item, "stop"] += 1
+                return self.reply(b"{}")
+        self.server.unexpected.append(self.path)
+        self.send_error(404)
+
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.post = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         self.do_GET()
 
 
-def play(work, binary, env):
+def fallback_segments(work):
+    # Simulate both a genuine SDR rendition and an unsafe server remux.
+    for item, kind in (("fallback", "sdr"), ("unsafe", "hdr")):
+        codec = (["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "5",
+                  "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709"]
+                 if kind == "sdr" else ["-c:v", "copy"])
+        subprocess.run(["ffmpeg", "-v", "error", "-i", f"{kind}.mkv", *codec, f"{item}.ts"],
+                       cwd=work, timeout=15, check=True)
+    return {key: (work / f"{key}.ts").read_bytes() for key in ("fallback", "unsafe")}
+
+
+def play(work, binary, env, items, hwdec):
     with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
         server.hits, server.unexpected = Counter(), []
-        server.fixtures = {item: (work / f"{kind}.mkv").read_bytes() for item, kind in ITEMS.items()}
+        server.fixtures = {item: (work / f"{kind}.mkv").read_bytes() for item, kind in items.items()}
+        if "fallback" in items:
+            server.segments = fallback_segments(work)
+            env["VK_DRIVER_FILES"] = env["VK_ICD_FILENAMES"] = str(work / "absent.json")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            env.update(JELLYBRIDGE_HWDEC="no", JELLYBRIDGE_MUTE="1",
+            env.update(JELLYBRIDGE_HWDEC=hwdec, JELLYBRIDGE_MUTE="1",
                        JELLYBRIDGE_MPV_OPTIONS="gpu-hwdec-interop=no",
-                       FIXTURE_PORT=str(server.server_port), FIXTURE_ITEMS=",".join(ITEMS))
+                       FIXTURE_PORT=str(server.server_port), FIXTURE_ITEMS=",".join(items))
             probe = subprocess.run([binary, "--exact", "probe::playback_colours", "--nocapture"],
                                    cwd=work, env=env, timeout=90, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
             if probe.returncode:
                 raise SystemExit(probe.stdout)
             for line in probe.stdout.splitlines():
-                if "Offscreen GL:" in line or "libmpv loaded ms=" in line:
+                if "Offscreen GL:" in line or "libmpv loaded ms=" in line or "checking decoded" in line:
                     print(line)
         finally:
             server.shutdown()
@@ -176,6 +232,27 @@ def verify_playback(results, hits):
     print("PASS: JellyBridge rendered the SDR, HDR10 and Profile 5 sequence on the SDR surface.")
 
 
+def verify_fallback(results, hits):
+    if [r["id"] for r in results] != ["denied", "disabled", "fallback", "unsafe", "recovery"]:
+        raise SystemExit("Missing fallback results")
+    for row in results:
+        item, loads, frames, error = (row[k] for k in ("id", "loads", "frames", "error"))
+        print(f"{item}: loads={loads} frames={len(frames)} error={error}")
+        if hits[item, "info"] != (2 if item in ("fallback", "unsafe") else 1):
+            raise SystemExit(f"{item}: incorrect negotiation count")
+        if item in ("fallback", "unsafe") and (hits[item, "playlist"] != 1 or not hits[item, "segment"]):
+            raise SystemExit(f"{item}: expected proxied HLS")
+        if hits[item, "stop"] != int(item in ("fallback", "unsafe")):
+            raise SystemExit(f"{item}: incorrect transcode cleanup")
+        if item in ("denied", "disabled", "unsafe"):
+            if not error or "SDR" not in error or loads or frames:
+                raise SystemExit(f"{item}: unsafe frame or missing refusal")
+        elif error or loads != 1 or len(frames) < 4 or any(
+                colours("sdr", signals.order("sdr", bars)) for bars in frames[-3:]):
+            raise SystemExit(f"{item}: expected correct SDR playback")
+    print("PASS: missing Vulkan, denied or disabled fallback, authorized HLS, unsafe remux and SDR recovery.")
+
+
 def reference(work, env):
     # This is an independent fixture sanity check, never a JellyBridge pass.
     (work / "grab.lua").write_text("""
@@ -216,6 +293,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference-only", action="store_true",
                         help="validate signals separately using mpv gpu-next under Xvfb")
+    parser.add_argument("--fallback", action="store_true", help="disable Vulkan and exercise Jellyfin SDR fallback")
+    parser.add_argument("--lib-dir", type=Path, help="directory with the libmpv.so.2 to test")
+    parser.add_argument("--hwdec", choices=("no", "auto-copy"), default="no")
     args = parser.parse_args()
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
@@ -228,10 +308,19 @@ def main():
                    XDG_CONFIG_HOME=work / "config", XDG_CACHE_HOME=work / "cache",
                    __EGL_VENDOR_LIBRARY_FILENAMES=vendor,
                    LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe")
+        if args.lib_dir:
+            lib_dir = args.lib_dir.resolve(strict=True)
+            if not (lib_dir / "libmpv.so.2").is_file():
+                raise SystemExit("Missing libmpv.so.2")
+            env["LD_LIBRARY_PATH"] = str(lib_dir)
         if args.reference_only:
             reference(work, env)
+        elif args.fallback:
+            items = {"denied": "dv", "disabled": "dv", "fallback": "dv",
+                     "unsafe": "dv", "recovery": "sdr"}
+            verify_fallback(*play(work, build(work), env, items, args.hwdec))
         else:
-            verify_playback(*play(work, build(work), env))
+            verify_playback(*play(work, build(work), env, ITEMS, args.hwdec))
 
 
 if __name__ == "__main__":

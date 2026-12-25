@@ -11,7 +11,7 @@ LIBPLACEBO=7.360.1
 NVHEADERS=n13.0.19.0
 DISPLAYINFO=0.2.0
 LIBVA=2.24.1
-STAMP="mpv$MPV-ff$FFMPEG-dav1d$DAV1D-ass$LIBASS-pl$LIBPLACEBO-nv$NVHEADERS-di$DISPLAYINFO-va$LIBVA-r1"
+STAMP="mpv$MPV-ff$FFMPEG-dav1d$DAV1D-ass$LIBASS-pl$LIBPLACEBO-nv$NVHEADERS-di$DISPLAYINFO-va$LIBVA-r2"
 PREFIX="/native/$STAMP/prefix"
 SOURCES="/native/sources"
 JOBS="$(nproc)"
@@ -22,7 +22,7 @@ apt-get install -y -qq --no-install-recommends \
     build-essential pkg-config curl ca-certificates xz-utils git nasm patchelf \
     python3-pip python3-jinja2 file imagemagick hwdata \
     libfreetype-dev libfribidi-dev libharfbuzz-dev libfontconfig-dev \
-    libva-dev libdrm-dev libegl-dev libgl-dev liblcms2-dev zlib1g-dev \
+    libvulkan-dev glslang-dev spirv-tools libva-dev libdrm-dev libegl-dev libgl-dev liblcms2-dev zlib1g-dev \
     libpulse-dev libasound2-dev >/dev/null
 # Ubuntu 22.04's meson is too old for mpv 0.41.
 pip3 install -q --disable-pip-version-check 'meson==1.6.1' 'ninja==1.11.1.4' 2>/dev/null
@@ -103,9 +103,11 @@ ffmpeg() {
     ./configure --prefix="$PREFIX" --enable-static --disable-shared --enable-pic \
         --disable-programs --disable-doc --disable-avdevice --disable-autodetect \
         --disable-encoders --disable-muxers --enable-encoder=mjpeg,png --enable-muxer=image2 \
-        --enable-libdav1d --enable-zlib --enable-iconv --enable-vaapi --enable-libdrm \
+        --enable-libplacebo --enable-vulkan --enable-libdav1d --enable-zlib --enable-iconv --enable-vaapi --enable-libdrm \
         --enable-ffnvcodec --enable-nvdec --enable-cuvid \
         --extra-cflags="-I$PREFIX/include" --extra-ldflags="-L$PREFIX/lib"
+    grep -qx "#define CONFIG_LIBPLACEBO_FILTER 1" config_components.h || return 1
+    grep -qx "#define CONFIG_SIDEDATA_FILTER 1" config_components.h || return 1
     make -j"$JOBS" && make install
 }
 
@@ -147,9 +149,17 @@ libplacebo() {
         https://code.videolan.org/videolan/libplacebo.git "$SOURCES/libplacebo-$LIBPLACEBO"
     rm -rf libplacebo-build
     meson setup libplacebo-build "$SOURCES/libplacebo-$LIBPLACEBO" --prefix="$PREFIX" --libdir=lib --buildtype=release \
-        --default-library=static -Dvulkan=disabled -Dopengl=enabled -Dshaderc=disabled -Dglslang=disabled \
+        --default-library=static -Dvulkan=enabled -Dvk-proc-addr=enabled -Dopengl=enabled -Dshaderc=disabled -Dglslang=enabled -Dprefer_static=true \
         -Dlcms=enabled -Ddemos=false -Dtests=false
     ninja -C libplacebo-build install
+    # FFmpeg's Vulkan filter needs recent headers. Use libplacebo's pinned
+    # Vulkan-Headers submodule with the host loader and driver.
+    cp -r "$SOURCES/libplacebo-$LIBPLACEBO/3rdparty/Vulkan-Headers/include/." "$PREFIX/include/"
+    # FFmpeg and mpv are C linkers, glslang is C++ and the static SPIR-V
+    # optimizer also references the core SPIR-V library.
+    promote_private
+    # FFmpeg's configure moves bare .a paths ahead of -lplacebo, breaking link order.
+    sed -Ei 's@/usr/lib/x86_64-linux-gnu/lib([^ ]+)\.a@-l\1@g; /^Libs:/s/$/ -lstdc++ -lpthread -lm/; s/-lSPIRV-Tools -lSPIRV-Tools-opt/-lSPIRV-Tools-opt -lSPIRV-Tools/' "$PREFIX/lib/pkgconfig/libplacebo.pc"
 }
 
 mpv() {
@@ -174,9 +184,9 @@ build_native() {
     step nvheaders nvheaders
     step libva libva
     step dav1d dav1d
+    step libplacebo libplacebo
     step ffmpeg ffmpeg
     step libass libass
-    step libplacebo libplacebo
     step displayinfo displayinfo
     step mpv mpv
 }
@@ -218,6 +228,16 @@ install -Dm644 /src/LICENSE "$BUNDLE/usr/share/doc/jellybridge/LICENSE"
 install -Dm644 /src/THIRD-PARTY-NOTICES.md "$BUNDLE/usr/share/doc/jellybridge/THIRD-PARTY-NOTICES.md"
 printf 'mpv %s (LGPL, -Dgpl=false)\nFFmpeg %s (LGPL)\ndav1d %s\nlibass %s\nlibplacebo %s\nnv-codec-headers %s\n' \
     "$MPV" "$FFMPEG" "$DAV1D" "$LIBASS" "$LIBPLACEBO" "$NVHEADERS" > "$BUNDLE/usr/share/doc/jellybridge/native-libraries.txt"
+
+# libplacebo statically links the Vulkan shader compiler and optimizer.
+DOC="$BUNDLE/usr/share/doc/jellybridge"
+for pkg in glslang-dev spirv-tools; do
+    dpkg-query -W -f='${Package} ${Version}\n' "$pkg" >> "$DOC/native-libraries.txt"
+    install -m644 "/usr/share/doc/$pkg/copyright" "$DOC/$pkg-copyright"
+done
+VKH="$SOURCES/libplacebo-$LIBPLACEBO/3rdparty/Vulkan-Headers"
+install -m644 "$VKH/LICENSE.md" "$DOC/Vulkan-Headers-LICENSE.md"
+install -m644 "$VKH/LICENSES/"*.txt "$DOC/"
 
 # Evidence the policy asks for: what the bundle needs from the host, and the
 # newest glibc symbol it uses.

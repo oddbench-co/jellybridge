@@ -43,7 +43,7 @@ Installed-Size: $size
 Section: video
 Priority: optional
 Homepage: https://github.com/oddbench-co/jellybridge
-Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libfontconfig1, libfreetype6, libharfbuzz0b, libfribidi0, libdrm2, liblcms2-2, libasound2 | libasound2t64, libpulse0, zlib1g, libxkbcommon0, libwayland-client0, libwayland-egl1, libx11-6, libxcursor1, libxi6, libxrandr2, hicolor-icon-theme
+Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, libgl1, libvulkan1, libegl1, libfontconfig1, libfreetype6, libharfbuzz0b, libfribidi0, libdrm2, liblcms2-2, libasound2 | libasound2t64, libpulse0, zlib1g, libxkbcommon0, libwayland-client0, libwayland-egl1, libx11-6, libxcursor1, libxi6, libxrandr2, hicolor-icon-theme
 Recommends: mesa-va-drivers | va-driver-all | va-driver
 Description: Native desktop client for Jellyfin
  JellyBridge browses and plays your Jellyfin library in a fast native

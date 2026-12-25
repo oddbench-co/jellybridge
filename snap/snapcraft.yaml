@@ -53,6 +53,7 @@ parts:
       - libfontconfig1
       - libfreetype6
       - libdrm2
+      - libvulkan1
       - libxkbcommon0
       - libxcursor1
       - libxi6

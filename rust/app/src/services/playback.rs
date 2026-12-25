@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::api;
-use crate::services::proxy::{PlaybackOrigin, ProxySession, start_proxy, strict_client};
+use crate::services::color::{Metadata, Source};
+use crate::services::proxy::{
+    PlaybackOrigin, ProxySession, start_proxy, start_sdr_proxy, strict_client,
+};
 use crate::services::session::StoredSession;
 
 const SUBTITLE_DIRECTORY_PREFIX: &str = "jellybridge-subs-v1-";
@@ -28,6 +31,8 @@ const TEXT_SUBTITLE_CODECS: &[&str] = &["srt", "subrip", "ass", "ssa", "vtt", "w
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlaybackError {
+    #[error("Jellyfin did not confirm an authorized, tone-mapped SDR transcode")]
+    NoSdrTranscode,
     #[error("the Jellyfin server URL is invalid")]
     InvalidServerUrl,
     #[error("the session token is empty or unreasonably large")]
@@ -86,6 +91,7 @@ impl PlaybackConfig {
 }
 
 pub struct PreparedPlayback {
+    pub source: Source,
     pub local_url: String,
     /// Identifies the stream to the server when reporting playback progress.
     pub media_source_id: String,
@@ -93,6 +99,7 @@ pub struct PreparedPlayback {
     /// The tracks the server would start this user with.
     pub track_defaults: ServerTrackDefaults,
     proxy: ProxySession,
+    stop_transcode: Option<reqwest::RequestBuilder>,
     /// Shared with the [`SubtitleFetcher`]: the directory outlives preparation
     /// now that subtitles are materialized after playback has already started,
     /// and is removed when the last of the two owners is dropped.
@@ -110,6 +117,15 @@ pub struct PreparedSubtitle {
 impl PreparedPlayback {
     pub async fn shutdown(self) {
         self.proxy.shutdown().await;
+        if let Some(stop) = self.stop_transcode
+            && stop
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .is_err()
+        {
+            tracing::warn!("could not stop Jellyfin SDR transcode");
+        }
     }
 }
 
@@ -171,7 +187,15 @@ pub async fn prepare_playback(
     cleanup_stale_subtitles();
     let client = strict_client().map_err(PlaybackError::PlaybackInfoRequest)?;
     let authorization = config.authorization()?;
-    let playback_info = request_playback_info(&client, &config, &authorization).await?;
+    let playback_info = request_playback_info(
+        &client,
+        &config,
+        &authorization,
+        &PlaybackInfoRequest {
+            device_profile: mpv_device_profile(),
+        },
+    )
+    .await?;
     let source = select_raw_source(&playback_info)?;
     let media_source_id = source
         .id
@@ -209,6 +233,7 @@ pub async fn prepare_playback(
     let local_url = proxy.local_url().as_str().to_owned();
     Ok((
         PreparedPlayback {
+            source: source.color(),
             local_url,
             media_source_id: media_source_id.to_owned(),
             play_session_id: playback_info
@@ -217,6 +242,7 @@ pub async fn prepare_playback(
                 .filter(|id| !id.is_empty()),
             track_defaults: ServerTrackDefaults::from_source(source),
             proxy,
+            stop_transcode: None,
             _temporary_subtitles: temporary_subtitles.clone(),
         },
         SubtitleFetcher {
@@ -232,6 +258,7 @@ async fn request_playback_info(
     client: &reqwest::Client,
     config: &PlaybackConfig,
     authorization: &HeaderValue,
+    body: &impl Serialize,
 ) -> Result<PlaybackInfoResponse, PlaybackError> {
     let mut url = config
         .server
@@ -244,9 +271,7 @@ async fn request_playback_info(
     let response = client
         .post(url)
         .header(reqwest::header::AUTHORIZATION, authorization.clone())
-        .json(&PlaybackInfoRequest {
-            device_profile: mpv_device_profile(),
-        })
+        .json(body)
         .send()
         .await
         .map_err(PlaybackError::PlaybackInfoRequest)?;
@@ -257,6 +282,177 @@ async fn request_playback_info(
         .json()
         .await
         .map_err(PlaybackError::PlaybackInfoJson)
+}
+
+fn sdr_request(source: &str, audio: Option<i64>, subtitle: Option<i64>) -> serde_json::Value {
+    serde_json::json!({
+        "MediaSourceId": source, "AudioStreamIndex": audio, "SubtitleStreamIndex": subtitle,
+        "EnableDirectPlay": false, "EnableDirectStream": false,
+        "EnableTranscoding": true, "AllowVideoStreamCopy": false,
+        "DeviceProfile": {
+            "Name": "JellyBridge SDR", "MaxStreamingBitrate": 40_000_000,
+            "DirectPlayProfiles": [],
+            "TranscodingProfiles": [{
+                "Type": "Video", "Protocol": "hls", "Container": "ts",
+                "VideoCodec": "h264", "AudioCodec": "aac", "Context": "Streaming"
+            }],
+            "CodecProfiles": [{
+                "Type": "Video", "Codec": "h264", "Conditions": [
+                    {"Condition": "Equals", "Property": "VideoRangeType", "Value": "SDR", "IsRequired": true},
+                    {"Condition": "LessThanEqual", "Property": "VideoBitDepth", "Value": "8", "IsRequired": true}
+                ]
+            }],
+            "SubtitleProfiles": mpv_device_profile().subtitle_profiles,
+        }
+    })
+}
+
+/// Use Jellyfin's single VOD rendition, not the master (which may contain
+/// arbitrary remote URIs and auth parameters). Preserve reverse-proxy prefixes.
+fn sdr_url(config: &PlaybackConfig, source: &MediaSource, session: &str) -> Option<Url> {
+    let source_id = source.id.as_deref()?;
+    let item = encode_path_segment(&config.item_id);
+    let mut url = config
+        .server
+        .join(source.transcoding_url.as_deref()?)
+        .ok()?;
+    let matches_item = |id: &str| {
+        let path = format!("videos/{id}/master.m3u8");
+        url.path().eq_ignore_ascii_case(&format!("/{path}"))
+            || config
+                .server
+                .join(&path)
+                .is_ok_and(|prefixed| url.path().eq_ignore_ascii_case(prefixed.path()))
+    };
+    // StreamInfo.ToUrl uses Guid.ToString() even for compact API item IDs.
+    let guid_matches = item.len() == 32
+        && item.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches_item(&format!(
+            "{}-{}-{}-{}-{}",
+            &item[..8],
+            &item[8..12],
+            &item[12..16],
+            &item[16..20],
+            &item[20..]
+        ));
+    if canonical_origin(&config.server) != canonical_origin(&url)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !(matches_item(&item) || guid_matches)
+        || url.fragment().is_some()
+        || session.trim().is_empty()
+        || !source.supports_transcoding
+    {
+        return None;
+    }
+    strip_query_credentials(&mut url);
+    let matches = |name: &str, expected: &str| {
+        let mut values = url
+            .query_pairs()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        values
+            .next()
+            .is_some_and(|(_, v)| v.eq_ignore_ascii_case(expected))
+            && values.next().is_none()
+    };
+    let has_session = url
+        .query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("PlaySessionId"));
+    if (has_session && !matches("PlaySessionId", session))
+        || !matches("MediaSourceId", source_id)
+        || !matches("VideoCodec", "h264")
+        || !matches("AllowVideoStreamCopy", "false")
+        || !matches("SegmentContainer", "ts")
+        || url
+            .query_pairs()
+            .any(|(key, _)| key.eq_ignore_ascii_case("static"))
+    {
+        return None;
+    }
+    let mut main = config
+        .server
+        .join(&format!("Videos/{item}/main.m3u8"))
+        .ok()?;
+    main.set_query(url.query());
+    if !has_session {
+        main.query_pairs_mut().append_pair("PlaySessionId", session);
+    }
+    Some(main)
+}
+
+impl PreparedPlayback {
+    /// At most one fallback negotiation for this item. Neither a generic
+    /// transcode URL nor BT.709 tags prove that Jellyfin tone maps: with
+    /// mapping disabled some versions still stamp SDR tags on HDR pixels.
+    pub async fn switch_to_sdr(
+        &mut self,
+        config: &PlaybackConfig,
+        audio: Option<i64>,
+        subtitle: Option<i64>,
+    ) -> Result<(), PlaybackError> {
+        let client = strict_client().map_err(PlaybackError::PlaybackInfoRequest)?;
+        let authorization = config.authorization()?;
+        for (path, property) in [
+            ("Users/Me", "/Policy/EnableVideoPlaybackTranscoding"),
+            ("System/Configuration/Encoding", "/EnableTonemapping"),
+        ] {
+            let url = config
+                .server
+                .join(path)
+                .map_err(|_| PlaybackError::InvalidServerUrl)?;
+            let info = client
+                .get(url)
+                .header(reqwest::header::AUTHORIZATION, authorization.clone())
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|_| PlaybackError::NoSdrTranscode)?
+                .json::<serde_json::Value>()
+                .await
+                .map_err(PlaybackError::PlaybackInfoJson)?;
+            if info.pointer(property).and_then(|v| v.as_bool()) != Some(true) {
+                return Err(PlaybackError::NoSdrTranscode);
+            }
+        }
+        let request = sdr_request(&self.media_source_id, audio, subtitle);
+        let info = request_playback_info(&client, config, &authorization, &request).await?;
+        let source = info
+            .media_sources
+            .iter()
+            .find(|source| source.id.as_ref() == Some(&self.media_source_id))
+            .ok_or(PlaybackError::NoSdrTranscode)?;
+        // A server that missed Dolby Vision cannot safely transcode IPTPQc2.
+        if !source
+            .video()
+            .is_some_and(|s| s.color.server_can_map(self.source))
+        {
+            return Err(PlaybackError::NoSdrTranscode);
+        }
+        let session = info
+            .play_session_id
+            .as_deref()
+            .ok_or(PlaybackError::NoSdrTranscode)?;
+        let url = sdr_url(config, source, session).ok_or(PlaybackError::NoSdrTranscode)?;
+        let stop = client
+            .delete(
+                config
+                    .server
+                    .join("Videos/ActiveEncodings")
+                    .map_err(|_| PlaybackError::InvalidServerUrl)?,
+            )
+            .query(&[("deviceId", api::device_id()), ("playSessionId", session)])
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
+            .timeout(std::time::Duration::from_secs(2));
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, authorization);
+        let proxy = start_sdr_proxy(client, PlaybackOrigin { url, headers }).await?;
+        self.stop_transcode = Some(stop);
+        self.source = Source::ServerSdr;
+        self.local_url = proxy.local_url().to_string();
+        self.play_session_id = info.play_session_id;
+        std::mem::replace(&mut self.proxy, proxy).shutdown().await;
+        Ok(())
+    }
 }
 
 fn select_raw_source(response: &PlaybackInfoResponse) -> Result<&MediaSource, PlaybackError> {
@@ -418,6 +614,10 @@ struct PlaybackInfoResponse {
 
 #[derive(Debug, Deserialize)]
 struct MediaSource {
+    #[serde(rename = "SupportsTranscoding", default)]
+    supports_transcoding: bool,
+    #[serde(rename = "TranscodingUrl")]
+    transcoding_url: Option<String>,
     #[serde(rename = "Id")]
     id: Option<String>,
     #[serde(rename = "SupportsDirectPlay", default)]
@@ -432,6 +632,18 @@ struct MediaSource {
     default_audio_stream_index: Option<i32>,
     #[serde(rename = "DefaultSubtitleStreamIndex", default)]
     default_subtitle_stream_index: Option<i32>,
+}
+
+impl MediaSource {
+    fn video(&self) -> Option<&MediaStream> {
+        self.media_streams
+            .iter()
+            .find(|s| s.kind.eq_ignore_ascii_case("video") && !s.is_external)
+    }
+
+    fn color(&self) -> Source {
+        self.video().map(|s| s.color.source()).unwrap_or_default()
+    }
 }
 
 /// The server's default audio and subtitle streams for a playback, as
@@ -455,6 +667,8 @@ impl ServerTrackDefaults {
 
 #[derive(Debug, Deserialize)]
 struct MediaStream {
+    #[serde(flatten)]
+    color: Metadata,
     #[serde(rename = "Index")]
     index: i32,
     #[serde(rename = "Type", default)]
@@ -685,6 +899,54 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
+
+    #[test]
+    fn sdr_negotiation_preserves_the_source_and_rejects_copy_or_foreign_urls() {
+        let request = sdr_request("src", Some(3), Some(-1));
+        assert_eq!(request["AudioStreamIndex"], 3);
+        assert_eq!(request["SubtitleStreamIndex"], -1);
+        assert_eq!(request["AllowVideoStreamCopy"], false);
+        assert_eq!(
+            request["DeviceProfile"]["CodecProfiles"][0]["Conditions"][0]["Value"],
+            "SDR"
+        );
+        let config = PlaybackConfig {
+            server: Url::parse("https://example.test/jellyfin/").unwrap(),
+            item_id: "00000000000000000000000000000001".into(),
+            user_id: "user".into(),
+            token: "fixture".into(),
+        };
+        let url = "/videos/00000000-0000-0000-0000-000000000001/master.m3u8?MediaSourceId=src&VideoCodec=h264&allowVideoStreamCopy=false&SegmentContainer=ts&api_key=fixture";
+        let mut source: MediaSource = serde_json::from_value(serde_json::json!({
+            "Id":"src","SupportsTranscoding":true,"TranscodingUrl":url,
+            "MediaStreams":[{"Type":"Video","Index":0,"DvProfile":5,"ColorTransfer":null}]
+        }))
+        .unwrap();
+        assert_eq!(
+            source.color(),
+            Source::DolbyVision {
+                compatible_base: false
+            }
+        );
+        let main = sdr_url(&config, &source, "play").unwrap();
+        assert_eq!(
+            main.path(),
+            format!("/jellyfin/Videos/{}/main.m3u8", config.item_id)
+        );
+        assert!(main.as_str().ends_with("PlaySessionId=play"));
+        assert!(!main.as_str().contains("fixture"));
+        for bad in [
+            format!("https://other.test{url}"),
+            format!("{url}&PlaySessionId=other"),
+            format!("{url}&Static=true"),
+            format!("{url}&VideoCodec=copy"),
+            url.replace("=false", "=true"),
+            url.replace("=src", "=other"),
+        ] {
+            source.transcoding_url = Some(bad);
+            assert!(sdr_url(&config, &source, "play").is_none());
+        }
+    }
 
     async fn mock_jellyfin() -> (SocketAddr, JoinHandle<()>, Arc<AtomicUsize>) {
         mock_jellyfin_with_subtitle_delay(Duration::ZERO).await

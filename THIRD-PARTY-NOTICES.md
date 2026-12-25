@@ -27,11 +27,14 @@ without GPL or non-free parts, so these libraries are LGPL.
 | dav1d | 1.5.4 | BSD-2-Clause | https://code.videolan.org/videolan/dav1d |
 | libass | 0.17.5 | ISC | https://github.com/libass/libass |
 | libplacebo | 7.360.1 | LGPL-2.1-or-later | https://code.videolan.org/videolan/libplacebo |
+| glslang | Ubuntu 22.04 glslang-dev | See bundled glslang-dev-copyright | https://github.com/KhronosGroup/glslang |
+| SPIRV-Tools | Ubuntu 22.04 spirv-tools | See bundled spirv-tools-copyright | https://github.com/KhronosGroup/SPIRV-Tools |
+| Vulkan-Headers | libplacebo submodule | Apache-2.0 or MIT | https://github.com/KhronosGroup/Vulkan-Headers |
 | libdisplay-info | 0.2.0 | MIT | https://gitlab.freedesktop.org/emersion/libdisplay-info |
 | libva, libva-drm | 2.24.1 | MIT | https://github.com/intel/libva |
 | nv-codec-headers | n13.0.19.0 | MIT | https://github.com/FFmpeg/nv-codec-headers |
 
-The Arch package uses the system's mpv instead and bundles none of these.
+The Arch source package uses the system's mpv. The prebuilt Arch package uses the Linux bundle.
 
 ## Windows installer and portable zip
 

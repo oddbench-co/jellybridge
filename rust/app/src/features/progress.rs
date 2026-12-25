@@ -27,6 +27,7 @@ pub fn position_ticks(seconds: f64) -> i64 {
 /// What the server needs to attribute a report to the right item and session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportTarget {
+    pub transcoding: bool,
     pub item_id: String,
     pub media_source_id: String,
     pub play_session_id: Option<String>,
@@ -156,6 +157,7 @@ mod tests {
 
     fn target() -> ReportTarget {
         ReportTarget {
+            transcoding: false,
             item_id: "item".into(),
             media_source_id: "source".into(),
             play_session_id: Some("session".into()),

@@ -89,6 +89,7 @@ pub struct UpNext {
 /// What the player screen shows, plus the chrome's own state.
 pub struct PlayerVm {
     pub status: String,
+    pub transcoding: bool,
     pub title: String,
     /// The playing item, for the favourite button.
     pub item_id: String,
@@ -148,6 +149,7 @@ impl Default for PlayerVm {
     fn default() -> Self {
         Self {
             status: String::new(),
+            transcoding: false,
             title: String::new(),
             item_id: String::new(),
             favorite: false,
@@ -258,7 +260,11 @@ pub fn apply_player_event(
 ) {
     let player = &mut state.player;
     match event {
-        PlayerEvent::Loaded => player.status.clear(),
+        PlayerEvent::Loaded { transcoding } => {
+            player.status.clear();
+            player.loading = false;
+            player.transcoding = transcoding;
+        }
         PlayerEvent::Paused(paused) => player.paused = paused,
         PlayerEvent::Volume(volume) => player.volume = volume as f32,
         PlayerEvent::Muted(muted) => player.muted = muted,
@@ -337,6 +343,8 @@ pub fn apply_player_event(
         PlayerEvent::RendererAvailable | PlayerEvent::Idle => {}
         PlayerEvent::Error(message) => {
             tracing::error!(%message, "application player failed");
+            player.loading = false;
+            player.buffering = false;
             player.status = message;
         }
     }
@@ -425,6 +433,7 @@ pub fn present_playback_started(
         player.speed_index = 2;
         player.ends_at_label.clear();
         player.decode_label.clear();
+        player.transcoding = false;
         player.position_label = format_playback_time(initial_position);
         player.duration_label = format_playback_time(initial_duration);
         // The previous item's chapter marks must not linger while the next
@@ -460,6 +469,7 @@ pub fn present_playback_failed(context: &AppContext, message: String) {
         state.busy = false;
         // Also on the player, for a failure while moving to the next item.
         state.player.loading = false;
+        state.player.buffering = false;
         state.player.status.clone_from(&message);
         state.message = message;
     });
@@ -683,7 +693,15 @@ pub fn draw(
             .request_repaint_after(std::time::Duration::from_secs_f64(SINGLE_CLICK_SECONDS));
     }
 
-    if state.player.loading || state.player.buffering {
+    if !state.player.status.is_empty() {
+        painter.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            &state.player.status,
+            egui::TextStyle::Body.resolve(ui.style()),
+            theme::TEXT_BRIGHT,
+        );
+    } else if state.player.loading || state.player.buffering {
         let spinner = Rect::from_center_size(screen.center(), vec2(64.0, 64.0));
         ui.put(
             spinner,
@@ -1267,7 +1285,15 @@ fn draw_playback_info(ui: &mut Ui, state: &mut UiState, screen: Rect, actions: &
             Some("Playback Info"),
             vec![
                 ("Player".to_owned(), "mpv".to_owned()),
-                ("Play method".to_owned(), "Direct playing".to_owned()),
+                (
+                    "Play method".to_owned(),
+                    if state.player.transcoding {
+                        "Transcoding to SDR"
+                    } else {
+                        "Direct playing"
+                    }
+                    .to_owned(),
+                ),
             ],
         ),
         (

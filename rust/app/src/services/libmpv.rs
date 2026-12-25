@@ -46,6 +46,7 @@ struct mpv_event_property {
 struct mpv_event_end_file {
     reason: c_int,
     error: c_int,
+    playlist_entry_id: i64,
 }
 
 #[repr(C)]
@@ -84,9 +85,11 @@ const FORMAT_DOUBLE: c_int = 5;
 
 const EVENT_NONE: c_int = 0;
 const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_START_FILE: c_int = 6;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
 const EVENT_IDLE: c_int = 11;
+const EVENT_VIDEO_RECONFIG: c_int = 17;
 const EVENT_PLAYBACK_RESTART: c_int = 21;
 const EVENT_PROPERTY_CHANGE: c_int = 22;
 
@@ -98,6 +101,7 @@ pub const RENDER_PARAM_API_TYPE: c_int = 1;
 pub const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 pub const RENDER_PARAM_OPENGL_FBO: c_int = 3;
 pub const RENDER_PARAM_FLIP_Y: c_int = 4;
+pub const RENDER_PARAM_DEPTH: c_int = 5;
 pub const RENDER_PARAM_X11_DISPLAY: c_int = 8;
 pub const RENDER_PARAM_WL_DISPLAY: c_int = 9;
 pub const RENDER_PARAM_ADVANCED_CONTROL: c_int = 10;
@@ -370,10 +374,12 @@ pub enum Value<'a> {
 
 pub enum Event<'a> {
     Shutdown,
+    StartFile(i64),
     FileLoaded,
     /// `MPV_END_FILE_REASON_*`.
-    EndFile(i32),
+    EndFile(i32, i64),
     PlaybackRestart,
+    VideoReconfig,
     PropertyChange {
         name: &'a str,
         value: Option<Value<'a>>,
@@ -544,11 +550,16 @@ impl Mpv {
         }
         Some(Ok(match event.event_id {
             EVENT_SHUTDOWN => Event::Shutdown,
+            // mpv_event_start_file contains only the playlist entry id.
+            EVENT_START_FILE if !event.data.is_null() => {
+                Event::StartFile(unsafe { *event.data.cast::<i64>() })
+            }
             EVENT_FILE_LOADED => Event::FileLoaded,
+            EVENT_VIDEO_RECONFIG => Event::VideoReconfig,
             EVENT_PLAYBACK_RESTART => Event::PlaybackRestart,
             EVENT_END_FILE if !event.data.is_null() => {
                 let end = unsafe { &*event.data.cast::<mpv_event_end_file>() };
-                Event::EndFile(end.reason)
+                Event::EndFile(end.reason, end.playlist_entry_id)
             }
             EVENT_PROPERTY_CHANGE if !event.data.is_null() => {
                 let property = unsafe { &*event.data.cast::<mpv_event_property>() };

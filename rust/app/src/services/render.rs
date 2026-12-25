@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
+use crate::services::color::Output;
 use crate::services::libmpv::{self as sys, Api};
 use eframe::glow::{self, HasContext};
 use libloading::Library;
@@ -35,8 +36,22 @@ pub static VIDEO_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// The window's `GL_VENDOR`, read once when the window is created.
 static GL_VENDOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+static SOFTWARE_GL: AtomicBool = AtomicBool::new(false);
+
 pub fn note_gl_vendor(gl: &glow::Context) {
     let _ = GL_VENDOR.set(unsafe { gl.get_parameter_string(glow::VENDOR) });
+    let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) }.to_ascii_lowercase();
+    SOFTWARE_GL.store(
+        renderer.contains("llvmpipe") || renderer.contains("softpipe"),
+        Ordering::Release,
+    );
+}
+
+/// Mesa's software rasterizers can produce entirely black frames during
+/// multipass framebuffer transitions with libmpv 0.41. Its single-pass path
+/// retains pass_colormanage and avoids those intermediate framebuffers.
+pub fn software_gl() -> bool {
+    SOFTWARE_GL.load(Ordering::Acquire)
 }
 
 /// The single hardware-decode interop mpv should load for this GPU, or
@@ -141,6 +156,8 @@ pub struct RenderHost {
     swap_pending: bool,
     /// mpv announced a frame that has not been drawn yet.
     frame_pending: bool,
+    visible_entry: i64,
+    output: Output,
     debug_checked: bool,
     debug_enabled_by_us: bool,
     /// The player was left: free the render context on the next paint.
@@ -181,6 +198,8 @@ impl RenderHost {
             target: None,
             swap_pending: false,
             frame_pending: false,
+            visible_entry: 0,
+            output: Output::Sdr,
             debug_checked: false,
             debug_enabled_by_us: false,
             release_requested: false,
@@ -192,14 +211,16 @@ impl RenderHost {
         }
     }
 
-    fn enable_debug_output(&mut self, gl: &glow::Context) {
+    fn inspect_window(&mut self, gl: &glow::Context) {
         if std::mem::replace(&mut self.debug_checked, true) {
             return;
         }
         let version = unsafe { gl.get_parameter_string(glow::VERSION) };
         let vendor = unsafe { gl.get_parameter_string(glow::VENDOR) };
         let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
-        tracing::info!(%version, %vendor, %renderer, "window OpenGL context");
+        self.output = window_output(gl);
+        self.slot.set_output(self.output);
+        tracing::info!(%version, %vendor, %renderer, output=?self.output, "window OpenGL context");
         if std::env::var_os("JELLYBRIDGE_GL_DEBUG").is_some() && gl.supports_debug() {
             let was_enabled = unsafe { gl.is_enabled(glow::DEBUG_OUTPUT) };
             unsafe {
@@ -304,7 +325,12 @@ impl RenderHost {
         {
             let _state = GlStateGuard::capture(gl);
             let (width, height) = target.size;
-            if let Err(error) = mpv.render(target.framebuffer.0.get() as i32, width, height) {
+            if let Err(error) = mpv.render(
+                target.framebuffer.0.get() as i32,
+                width,
+                height,
+                self.output,
+            ) {
                 tracing::debug!(%error, "final frame before release failed");
             }
             mpv.report_swap();
@@ -319,6 +345,7 @@ impl RenderHost {
         }
         self.swap_pending = false;
         self.frame_pending = false;
+        self.visible_entry = 0;
         // The next `loadfile` must wait for the next context again.
         self.ready.send_replace(false);
         tracing::info!(
@@ -335,7 +362,7 @@ impl RenderHost {
     /// Draws the current video frame into the bound framebuffer at
     /// `viewport`. Must run with the window's GL context current.
     pub fn draw(&mut self, gl: &glow::Context, viewport: VideoViewport) -> Result<(), RenderError> {
-        self.enable_debug_output(gl);
+        self.inspect_window(gl);
         if !self.ensure_mpv()? {
             return Ok(());
         }
@@ -363,7 +390,7 @@ impl RenderHost {
             if let Some(old) = self.target.take() {
                 old.destroy(gl);
             }
-            self.target = Some(FrameTarget::create(gl, width, height)?);
+            self.target = Some(FrameTarget::create(gl, width, height, self.output)?);
         }
         let target = self.target.as_ref().expect("created above");
         // mpv's own render call would block the UI thread until the frame's
@@ -388,15 +415,13 @@ impl RenderHost {
                 None => true,
             }
         };
-        if resized || due {
+        // A preflight draw is needed to let libmpv finish VO setup. Force a
+        // fresh render when the worker releases this entry, even if the last
+        // draw consumed the frame notification while checking the decoder.
+        let entry = self.slot.visible_entry();
+        let redraw = resized || due || (entry != 0 && entry != self.visible_entry);
+        if redraw {
             self.frame_pending = false;
-            VIDEO_FRAMES.fetch_add(1, Ordering::Relaxed);
-            if let Some(requested) = PLAY_REQUESTED.lock().ok().and_then(|mut slot| slot.take()) {
-                tracing::info!(
-                    ms = requested.elapsed().as_secs_f64() * 1000.0,
-                    "time_to_first_frame"
-                );
-            }
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
                 gl.viewport(0, 0, width, height);
@@ -404,8 +429,29 @@ impl RenderHost {
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
             }
-            mpv.render(target.framebuffer.0.get() as i32, width, height)?;
+            mpv.render(
+                target.framebuffer.0.get() as i32,
+                width,
+                height,
+                self.output,
+            )?;
             self.swap_pending = true;
+        }
+
+        // Pump even while paused: mpv cannot finish configuring its VO
+        // otherwise. Never blit the unverified base layer into the window.
+        self.visible_entry = entry;
+        if entry == 0 || entry != self.slot.visible_entry() {
+            return Ok(());
+        }
+        if redraw {
+            VIDEO_FRAMES.fetch_add(1, Ordering::Relaxed);
+            if let Some(requested) = PLAY_REQUESTED.lock().ok().and_then(|mut slot| slot.take()) {
+                tracing::info!(
+                    ms = requested.elapsed().as_secs_f64() * 1000.0,
+                    "time_to_first_frame"
+                );
+            }
         }
 
         // Copy into the window. The guard captured the framebuffer egui is
@@ -472,6 +518,84 @@ impl Drop for RenderHost {
     }
 }
 
+fn internal_format(output: Output) -> u32 {
+    match output {
+        Output::Sdr | Output::Limited => glow::RGBA8,
+        Output::Hdr10 => glow::RGB10_A2,
+    }
+}
+
+/// A monitor's EDID, a 10-bit visual or a Vulkan device alone says nothing
+/// about the window's transfer function. Only trust an actual BT.2020 PQ
+/// drawable. Ordinary eframe windows are SDR, including on HDR desktops.
+/// The render API has no native Dolby Vision signalling mechanism.
+fn window_output(gl: &glow::Context) -> Output {
+    // gl_video disables colour management before GLSL 1.30.
+    if gl.version().major < 3 {
+        return Output::Limited;
+    }
+    #[cfg(target_os = "linux")]
+    if egl_pq_surface() {
+        // SAFETY: called with the window's current context from draw().
+        unsafe {
+            let attachment = if gl.version().is_embedded {
+                glow::BACK
+            } else {
+                glow::BACK_LEFT
+            };
+            if gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) == 0
+                && [
+                    glow::FRAMEBUFFER_ATTACHMENT_RED_SIZE,
+                    glow::FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
+                    glow::FRAMEBUFFER_ATTACHMENT_BLUE_SIZE,
+                ]
+                .into_iter()
+                .all(|channel| {
+                    gl.get_framebuffer_attachment_parameter_i32(
+                        glow::DRAW_FRAMEBUFFER,
+                        attachment,
+                        channel,
+                    ) >= 10
+                })
+            {
+                return Output::Hdr10;
+            }
+        }
+    }
+    Output::Sdr
+}
+
+#[cfg(target_os = "linux")]
+fn egl_pq_surface() -> bool {
+    type Display = unsafe extern "C" fn() -> *mut c_void;
+    type Surface = unsafe extern "C" fn(i32) -> *mut c_void;
+    type Query = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, *mut i32) -> u32;
+    const EGL_DRAW: i32 = 0x3059;
+    const EGL_GL_COLORSPACE: i32 = 0x309d;
+    const EGL_GL_COLORSPACE_BT2020_PQ_EXT: i32 = 0x3340;
+    // SAFETY: EGL signatures from egl.h; handles are queried on the GL
+    // thread and never retained. GLX, no surface and unsupported queries
+    // all fail closed to the SDR render target.
+    unsafe {
+        let Ok(lib) = Library::new("libEGL.so.1") else {
+            return false;
+        };
+        let (Ok(display), Ok(surface), Ok(query)) = (
+            lib.get::<Display>(b"eglGetCurrentDisplay\0"),
+            lib.get::<Surface>(b"eglGetCurrentSurface\0"),
+            lib.get::<Query>(b"eglQuerySurface\0"),
+        ) else {
+            return false;
+        };
+        let (display, surface) = (display(), surface(EGL_DRAW));
+        let mut color = 0;
+        !display.is_null()
+            && !surface.is_null()
+            && query(display, surface, EGL_GL_COLORSPACE, &mut color) != 0
+            && color == EGL_GL_COLORSPACE_BT2020_PQ_EXT
+    }
+}
+
 /// mpv's render target: one texture-backed framebuffer at the video's size.
 /// One is enough -- the blit into the window happens before this callback
 /// returns, so nothing samples it while mpv draws the next frame.
@@ -482,7 +606,12 @@ struct FrameTarget {
 }
 
 impl FrameTarget {
-    fn create(gl: &glow::Context, width: i32, height: i32) -> Result<Self, RenderError> {
+    fn create(
+        gl: &glow::Context,
+        width: i32,
+        height: i32,
+        output: Output,
+    ) -> Result<Self, RenderError> {
         unsafe {
             let texture = gl
                 .create_texture()
@@ -499,12 +628,16 @@ impl FrameTarget {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                internal_format(output) as i32,
                 width,
                 height,
                 0,
                 glow::RGBA,
-                glow::UNSIGNED_BYTE,
+                if output == Output::Hdr10 {
+                    glow::UNSIGNED_INT_2_10_10_10_REV
+                } else {
+                    glow::UNSIGNED_BYTE
+                },
                 glow::PixelUnpackData::Slice(None),
             );
             let framebuffer = match gl.create_framebuffer() {
@@ -766,20 +899,31 @@ impl RawRenderContext {
         unsafe { self.api.time_ns(self.core) }
     }
 
-    fn render(&self, framebuffer: i32, width: i32, height: i32) -> Result<(), RenderError> {
+    fn render(
+        &self,
+        framebuffer: i32,
+        width: i32,
+        height: i32,
+        output: Output,
+    ) -> Result<(), RenderError> {
         let mut fbo = sys::mpv_opengl_fbo {
             fbo: framebuffer,
             w: width,
             h: height,
-            internal_format: glow::RGBA8 as i32,
+            internal_format: internal_format(output) as i32,
         };
         let mut flip = 1_i32;
+        let mut depth = if output == Output::Hdr10 { 10_i32 } else { 8 };
         // Never wait for the display time here: `draw` times frames itself.
         let mut block = 0_i32;
         let mut parameters = [
             sys::mpv_render_param {
                 kind: sys::RENDER_PARAM_OPENGL_FBO,
                 data: (&mut fbo as *mut sys::mpv_opengl_fbo).cast(),
+            },
+            sys::mpv_render_param {
+                kind: sys::RENDER_PARAM_DEPTH,
+                data: (&mut depth as *mut i32).cast(),
             },
             sys::mpv_render_param {
                 kind: sys::RENDER_PARAM_FLIP_Y,

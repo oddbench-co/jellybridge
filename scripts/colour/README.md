@@ -6,6 +6,8 @@ second is an optional, independent check of the generated signals.
 ```sh
 python3 scripts/colour/check.py
 python3 scripts/colour/check.py --reference-only
+python3 scripts/colour/check.py --hwdec auto-copy
+python3 scripts/colour/check.py --fallback
 ```
 
 Use Python 3.10+, the pinned Rust toolchain with the locked crates cached,
@@ -16,15 +18,29 @@ needs xvfb-run, Xauth and mpv with Lua and gpu-next/OpenGL. Tested with x265
 4.4, mkvmerge 103, FFmpeg 9.1, mpv 0.42, libplacebo 7.387 and Mesa 26.3.
 Missing tools, missing metadata, timeouts and missing results fail the run.
 
+For local Dolby Vision rendering, use a libmpv build whose FFmpeg includes
+the libplacebo filter and a working Vulkan ICD. Add `--lib-dir DIR` to test
+a specific directory containing libmpv.so.2 and its bundled libraries.
+`--hwdec auto-copy` allows copy-back decoding. Check the printed decoder
+to see which device actually ran. Software decoding still uses Vulkan
+for libplacebo.
+
+`--fallback` disables the Vulkan driver in the probe, checks refusal under
+a denied policy or disabled tone mapping, serves an authorized H.264 SDR transcode, then substitutes
+an HDR remux that must be refused and checks SDR recovery. Both HLS sessions
+must be stopped by ID. This test needs FFmpeg with libx264. All HTTP
+responses are fixtures. It does not test a real Jellyfin encoder, a physical
+HDR monitor or native Dolby Vision output.
+
 ## What runs
 
 The runner adds a test module to a temporary copy of the binary crate under
 `target/` and builds it with `scripts/cargo-env.sh test --locked --offline`.
 Only the build cache in `target/colour-probe/` persists. The probe has a
 fresh home, temporary and config directories, no desktop display, no audio
-and no hardware decoder. It loads the system libmpv. No account or media
-is needed. A loopback HTTP fixture supplies Jellyfin responses and only
-serves static streams. It uses [Jellyfin's integer DV flags](https://github.com/jellyfin/jellyfin/blob/master/MediaBrowser.Model/Entities/MediaStream.cs).
+and software decoding by default. It loads the system libmpv by default. No account or media
+is needed. A loopback HTTP fixture supplies Jellyfin responses and
+serves static streams for the standard sequence. It uses [Jellyfin's integer DV flags](https://github.com/jellyfin/jellyfin/blob/master/MediaBrowser.Model/Entities/MediaStream.cs).
 
 The real `play_item_by_id` flow requests item details and PlaybackInfo,
 prepares the proxy, configures the player and loads each item. One player
@@ -85,10 +101,10 @@ for x265.
 
 ## Coverage limits
 
-This check exercises an unknown display and an SDR output surface. It cannot
-certify native output, hardware decoding, dynamic reshaping, 4K throughput
-or a particular release bundle. Removing RPUs tests unavailable metadata.
-It does not remove a runtime conversion backend.
+The standard check exercises an unknown display and an SDR output surface.
+It cannot certify native output, hardware decoding, dynamic reshaping, 4K
+throughput or a particular release bundle. Removing RPUs tests unavailable
+metadata. The separate `--fallback` run disables Vulkan.
 
 For capability-policy tests, keep this SDR expectation even when an HDR or
 DV monitor is advertised but the application surface cannot signal it.

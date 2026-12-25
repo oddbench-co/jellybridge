@@ -10,6 +10,7 @@ use crate::features::detail::{
 };
 use crate::features::now_playing::{NowPlaying, PlayerOverlay, PreviousAction, previous_action};
 use crate::features::progress::{PlaybackReporter, ProgressReport, ReportTarget};
+use crate::services::color::{Failure, Source};
 use crate::services::playback::{
     PlaybackConfig, ServerTrackDefaults, SubtitleFetcher, prepare_playback,
 };
@@ -309,7 +310,7 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
         if let Some(old) = old {
             old.shutdown().await;
         }
-        let prepared = prepare_playback(config).await;
+        let prepared = prepare_playback(config.clone()).await;
         if !ctx.is_current(generation) {
             if let Ok((prepared, _)) = prepared {
                 prepared.shutdown().await;
@@ -321,13 +322,9 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
             return;
         }
         match prepared {
-            Ok((prepared, fetcher)) => {
+            Ok((mut prepared, fetcher)) => {
                 let (audio_source_index, subtitle_source_index) =
                     resolved_playback_sources(&detail, &settings, &prepared.track_defaults);
-                // Doubles as this playback's identity: the proxy's secret path
-                // is fresh for every prepared stream.
-                let local_url = prepared.local_url.clone();
-                let uri = local_url.clone();
                 if let Ok(mut tracks) = ctx.player_tracks.lock() {
                     tracks.preference_key = Some(preference_key);
                 }
@@ -345,11 +342,6 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                 // file loads.
                 let _ = ctx.player_sender.send(PlayerCommand::Configure(options));
                 load_now_playing_context(&ctx, &detail);
-                let target = ReportTarget {
-                    item_id: detail.id.clone(),
-                    media_source_id: prepared.media_source_id.clone(),
-                    play_session_id: prepared.play_session_id.clone(),
-                };
                 // Enter the player screen before loading, not after: the
                 // rendering notifier only builds mpv's render context on a
                 // frame drawn with this screen showing.
@@ -360,14 +352,18 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                     initial_duration,
                 );
                 wait_for_render_context(&ctx).await;
-                if ctx
-                    .player_sender
-                    .send(PlayerCommand::Load {
-                        uri,
+                finish_report(&ctx.reporter, &ctx.state, &ctx.runtime, &ctx.refresh);
+                loop {
+                    if !ctx.is_current(generation) {
+                        prepared.shutdown().await;
+                        return;
+                    }
+                    let (checked, result) = tokio::sync::oneshot::channel();
+                    let command = PlayerCommand::Load {
+                        uri: prepared.local_url.clone(),
+                        source: prepared.source,
+                        checked,
                         start_seconds: initial_position,
-                        // External text subtitles are not here: they are
-                        // fetched below, after playback has started, and
-                        // attached as each one arrives.
                         subtitles: Vec::new(),
                         audio_source_index,
                         subtitle_source_index,
@@ -377,22 +373,55 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                             .filter(|stream| stream.is_external)
                             .map(|stream| i64::from(stream.index))
                             .collect(),
-                    })
-                    .is_err()
-                {
+                    };
+                    if ctx.player_sender.send(command).is_err() {
+                        prepared.shutdown().await;
+                        ui::player::present_playback_failed(
+                            &ctx,
+                            "The MPV player worker is unavailable".to_owned(),
+                        );
+                        return;
+                    }
+                    let result = result.await;
+                    if !ctx.is_current(generation) {
+                        prepared.shutdown().await;
+                        return;
+                    }
+                    let failure = match result {
+                        Ok(Ok(())) => break,
+                        Ok(Err(failure)) => failure,
+                        Err(_) => Failure::Stream,
+                    };
+                    if failure == Failure::LocalColor && prepared.source != Source::ServerSdr {
+                        let attempt = prepared.switch_to_sdr(
+                            &config,
+                            audio_source_index,
+                            subtitle_source_index,
+                        );
+                        match tokio::time::timeout(std::time::Duration::from_secs(20), attempt)
+                            .await
+                        {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(error)) => tracing::warn!(%error, "SDR fallback unavailable"),
+                            Err(_) => tracing::warn!("SDR fallback negotiation timed out"),
+                        }
+                    }
                     prepared.shutdown().await;
-                    ui::player::present_playback_failed(
-                        &ctx,
-                        "The MPV player worker is unavailable".to_owned(),
-                    );
+                    if ctx.is_current(generation) {
+                        ui::player::present_playback_failed(&ctx, failure.to_string());
+                    }
                     return;
                 }
+                let local_url = prepared.local_url.clone();
+                let target = ReportTarget {
+                    item_id: detail.id.clone(),
+                    media_source_id: prepared.media_source_id.clone(),
+                    play_session_id: prepared.play_session_id.clone(),
+                    transcoding: prepared.source == Source::ServerSdr,
+                };
                 if let Ok(mut slot) = ctx.playback.lock() {
                     *slot = Some(prepared);
                 }
-                // Tell the server the previous item stopped before claiming
-                // the session for this one.
-                finish_report(&ctx.reporter, &ctx.state, &ctx.runtime, &ctx.refresh);
                 let start = ctx
                     .reporter
                     .lock()
@@ -727,6 +756,8 @@ pub fn resolved_playback_sources(
 }
 
 pub fn stop_remote_playback(context: &AppContext) {
+    // Invalidate a pending load or SDR negotiation before it can reopen the player.
+    context.next_generation();
     if let Ok(mut state) = context.state.lock() {
         state.queue = None;
     }

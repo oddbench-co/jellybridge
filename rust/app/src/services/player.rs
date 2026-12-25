@@ -12,12 +12,13 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::color::{Failure, Frame, Output, Route, Source};
 use super::libmpv::{
     self, END_FILE_REASON_EOF, END_FILE_REASON_ERROR, Event, Mpv, Value, mpv_handle,
 };
@@ -32,6 +33,8 @@ pub enum PlayerCommand {
     Prepare,
     Load {
         uri: String,
+        source: Source,
+        checked: tokio::sync::oneshot::Sender<Result<(), Failure>>,
         start_seconds: f64,
         subtitles: Vec<PlayerSubtitleFile>,
         audio_source_index: Option<i64>,
@@ -140,7 +143,9 @@ impl std::fmt::Display for HardwareDecodePath {
 
 #[derive(Clone, Debug)]
 pub enum PlayerEvent {
-    Loaded,
+    Loaded {
+        transcoding: bool,
+    },
     Paused(bool),
     Volume(f64),
     Muted(bool),
@@ -214,6 +219,9 @@ struct SlotInner {
     /// Set by the worker when mpv has stopped with nothing queued, cleared
     /// when a load starts.
     idle: AtomicBool,
+    // Zero until the decoder and filter output for an entry are verified.
+    visible_entry: AtomicI64,
+    output: std::sync::OnceLock<Output>,
 }
 
 #[derive(Default)]
@@ -269,6 +277,18 @@ impl RenderClientSlot {
     /// Whether mpv has finished stopping and nothing is queued to play.
     pub fn player_idle(&self) -> bool {
         self.0.idle.load(Ordering::Acquire)
+    }
+
+    pub fn visible_entry(&self) -> i64 {
+        self.0.visible_entry.load(Ordering::Acquire)
+    }
+
+    pub fn set_output(&self, output: Output) {
+        self.0.output.get_or_init(|| output);
+    }
+
+    fn output(&self) -> Output {
+        self.0.output.get().copied().unwrap_or_default()
     }
 
     fn set_idle(&self, idle: bool) {
@@ -330,7 +350,7 @@ impl WakeTarget {
 }
 
 impl PlayerSender {
-    pub fn send(&self, command: PlayerCommand) -> Result<(), SendError<PlayerCommand>> {
+    pub fn send(&self, command: PlayerCommand) -> Result<(), Box<SendError<PlayerCommand>>> {
         self.sender.send(command)?;
         self.wake.wake();
         Ok(())
@@ -438,6 +458,9 @@ fn build_mpv() -> Result<(Mpv, NonNull<mpv_handle>), PlayerCreateError> {
             other => other?,
         }
     }
+    if super::render::software_gl() {
+        core.set_option("gpu-dumb-mode", "yes")?;
+    }
     if let Some(interop) = super::render::preferred_hwdec_interop() {
         tracing::info!(interop, "libmpv hardware-decode interop");
         core.set_option("gpu-hwdec-interop", interop)?;
@@ -521,10 +544,36 @@ fn mpv_handle_of(mpv: &Mpv) -> NonNull<mpv_handle> {
 }
 
 struct PendingLoad {
+    uri: String,
+    source: Source,
+    route: Route,
+    software: bool,
+    output: Output,
+    checked: tokio::sync::oneshot::Sender<Result<(), Failure>>,
+    entry: i64,
+    deadline: Instant,
     start_seconds: f64,
     subtitles: Vec<PlayerSubtitleFile>,
     audio_source_index: Option<i64>,
     subtitle_source_index: Option<i64>,
+}
+
+impl PendingLoad {
+    fn open(&mut self, mpv: &Mpv) -> Result<(), libmpv::Error> {
+        let options = self.route.options(self.output);
+        tracing::info!(source=?self.source, route=?self.route, output=?self.output, "opening video");
+        mpv.command(&["loadfile", &self.uri, "replace", "-1", &options])?;
+        self.entry = mpv.get_i64("playlist/0/id")?;
+        self.deadline = Instant::now() + Duration::from_secs(30);
+        Ok(())
+    }
+
+    fn fail(self, mpv: &Mpv, failure: Failure) {
+        if let Err(error) = mpv.command(&["stop"]) {
+            tracing::warn!(%error, "stopping an unverified stream failed");
+        }
+        let _ = self.checked.send(Err(failure));
+    }
 }
 
 fn worker_loop(
@@ -537,10 +586,7 @@ fn worker_loop(
 ) -> WorkerExit {
     let mut load_state = LoadState::default();
     let mut exit = WorkerExit::Shutdown;
-    if matches!(first, PlayerCommand::Load { .. }) {
-        slot.set_idle(false);
-    }
-    if let Err(error) = apply_command(&mpv, first, &mut load_state, event_sink) {
+    if let Err(error) = apply_command(&mpv, first, &mut load_state, slot, event_sink) {
         event_sink(PlayerEvent::Error(format!(
             "player command failed: {error}"
         )));
@@ -549,6 +595,8 @@ fn worker_loop(
     // then is it polled. Otherwise the thread sleeps in `mpv_wait_event` until
     // mpv has an event or `PlayerSender` wakes it for a command.
     let mut loaded = false;
+    let mut current_entry = None;
+    let mut active_color = None;
     let mut paused = false;
     let mut poll_now = false;
     let mut stats = false;
@@ -568,12 +616,15 @@ fn worker_loop(
                     poll_now = enabled;
                 }
                 Ok(command) => {
-                    if matches!(command, PlayerCommand::Load { .. }) {
-                        slot.set_idle(false);
+                    if matches!(command, PlayerCommand::Load { .. } | PlayerCommand::Stop) {
+                        loaded = false;
+                        poll_now = false;
                         // A new item starts with Playback Info closed.
                         stats = false;
                     }
-                    if let Err(error) = apply_command(&mpv, command, &mut load_state, event_sink) {
+                    if let Err(error) =
+                        apply_command(&mpv, command, &mut load_state, slot, event_sink)
+                    {
                         event_sink(PlayerEvent::Error(format!(
                             "player command failed: {error}"
                         )));
@@ -587,7 +638,11 @@ fn worker_loop(
         // is drained without waiting.
         // A poll asked for now (Playback Info opened while paused) must not
         // wait for mpv's next event.
-        let mut timeout = if poll_now {
+        let mut timeout = if let Some(load) = &load_state.pending_load {
+            load.deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64()
+        } else if loaded && poll_now {
             0.0
         } else if loaded && !paused {
             next_progress_poll
@@ -599,25 +654,61 @@ fn worker_loop(
         while let Some(event) = mpv.wait_event(timeout) {
             timeout = 0.0;
             match event {
+                Ok(Event::StartFile(entry)) => current_entry = Some(entry),
                 Ok(Event::FileLoaded) => {
-                    if let Some(load) = load_state.pending_load.take()
+                    if let Some(load) = &load_state.pending_load
+                        && Some(load.entry) == current_entry
                         && let Err(error) =
                             finish_load(&mpv, load, &load_state.external_stream_indexes)
                     {
-                        event_sink(PlayerEvent::Error(format!(
-                            "post-load setup failed: {error}"
-                        )));
+                        tracing::warn!(%error, "post-load track or seek setup failed");
                     }
-                    tracing::info!("libmpv loaded media");
-                    let hardware = mpv
-                        .get_string("hwdec-current")
-                        .map(|value| classify_hwdec(&value))
-                        .unwrap_or(HardwareDecodePath::Software);
-                    tracing::info!(decode_path = %hardware, "classified libmpv decode path");
+                }
+                Ok(Event::PlaybackRestart) if load_state.pending_load.is_some() => {
+                    let Some(mut load) = load_state.pending_load.take() else {
+                        continue;
+                    };
+                    if Some(load.entry) != current_entry {
+                        load_state.pending_load = Some(load);
+                        continue;
+                    }
+                    let frame = Frame::read(&mpv);
+                    tracing::info!(?frame, route=?load.route, "checking decoded video and renderer");
+                    match load
+                        .route
+                        .verify(load.source, &frame, load.output, load.software)
+                    {
+                        Ok(Some(next)) => {
+                            load.route = next;
+                            if let Err(error) = load.open(&mpv) {
+                                tracing::warn!(%error, "local colour conversion unavailable");
+                                load.fail(&mpv, Failure::LocalColor);
+                            } else {
+                                load_state.pending_load = Some(load);
+                            }
+                            continue;
+                        }
+                        Err(failure) => {
+                            load.fail(&mpv, failure);
+                            continue;
+                        }
+                        Ok(None) => {}
+                    }
+                    if load.checked.is_closed()
+                        || mpv.set_property("pause", Value::Flag(false)).is_err()
+                    {
+                        load.fail(&mpv, Failure::Stream);
+                        continue;
+                    }
                     loaded = true;
+                    active_color = Some((load.route, load.source, load.output, load.software));
                     poll_now = true;
-                    event_sink(PlayerEvent::Loaded);
-                    event_sink(PlayerEvent::HardwarePath(hardware));
+                    slot.0.visible_entry.store(load.entry, Ordering::Release);
+                    let _ = load.checked.send(Ok(()));
+                    event_sink(PlayerEvent::Loaded {
+                        transcoding: load.source == Source::ServerSdr,
+                    });
+                    event_sink(PlayerEvent::HardwarePath(classify_hwdec(&frame.decoder)));
                     event_sink(read_tracks(&mpv, &load_state.external_stream_indexes));
                     event_sink(read_chapters(&mpv));
                 }
@@ -626,8 +717,10 @@ fn worker_loop(
                     value: Some(Value::Flag(value)),
                 }) => {
                     paused = value;
-                    poll_now = true;
-                    event_sink(PlayerEvent::Paused(value));
+                    if loaded {
+                        poll_now = true;
+                        event_sink(PlayerEvent::Paused(value));
+                    }
                 }
                 Ok(Event::PropertyChange {
                     name: "volume",
@@ -663,9 +756,34 @@ fn worker_loop(
                 // reports `eof-reached` instead; END_FILE then only means the
                 // file was stopped or replaced (leaving, or the next episode),
                 // which must not read as "ended" -- that starts autoplay.
-                Ok(Event::EndFile(reason)) => {
+                Ok(Event::EndFile(reason, entry)) => {
+                    if let Some(mut load) = load_state.pending_load.take() {
+                        if load.entry != entry {
+                            load_state.pending_load = Some(load);
+                            continue;
+                        }
+                        // A missing lavfi filter, failed Vulkan init or a
+                        // decoder that lost all RPUs can end before restart.
+                        match load.route.unavailable(load.source) {
+                            Ok(next) => {
+                                load.route = next;
+                                if load.open(&mpv).is_ok() {
+                                    load_state.pending_load = Some(load);
+                                    continue;
+                                }
+                                let _ = load.checked.send(Err(Failure::LocalColor));
+                            }
+                            Err(error) => {
+                                let _ = load.checked.send(Err(error));
+                            }
+                        }
+                        slot.set_idle(true);
+                        event_sink(PlayerEvent::Idle);
+                        continue;
+                    }
+                    slot.0.visible_entry.store(0, Ordering::Release);
                     tracing::info!(reason, "libmpv ended media");
-                    loaded = false;
+                    let was_loaded = std::mem::take(&mut loaded);
                     // Stopped with nothing queued: the demuxer cache and the
                     // decoder's buffers were just freed (~180 MB after a 4K
                     // film), but glibc keeps freed pages unless asked.
@@ -674,9 +792,9 @@ fn worker_loop(
                         slot.set_idle(true);
                         event_sink(PlayerEvent::Idle);
                     }
-                    if reason == END_FILE_REASON_EOF {
+                    if was_loaded && reason == END_FILE_REASON_EOF {
                         event_sink(PlayerEvent::Ended);
-                    } else if reason == END_FILE_REASON_ERROR {
+                    } else if was_loaded && reason == END_FILE_REASON_ERROR {
                         event_sink(PlayerEvent::Error("The stream could not be played".into()));
                     }
                 }
@@ -684,12 +802,33 @@ fn worker_loop(
                     name: "eof-reached",
                     value: Some(Value::Flag(true)),
                 }) => {
+                    if !loaded || load_state.pending_load.is_some() {
+                        continue;
+                    }
                     tracing::info!("libmpv reached the end of the media");
                     event_sink(PlayerEvent::Ended);
                 }
-                // A seek while paused moves the position without the clock
-                // running: report where it landed.
-                Ok(Event::PlaybackRestart) => poll_now = true,
+                // A seek or decoder reconfiguration must not silently drop
+                // the filter or switch an SDR rendition to an HDR stream.
+                // Teardown events can have no output parameters at all.
+                Ok(Event::VideoReconfig | Event::PlaybackRestart) if loaded => {
+                    poll_now = true;
+                    if let Some((route, source, output, software)) = active_color {
+                        let frame = Frame::read(&mpv);
+                        if frame.has_output()
+                            && route.verify(source, &frame, output, software) != Ok(None)
+                        {
+                            slot.0.visible_entry.store(0, Ordering::Release);
+                            loaded = false;
+                            if let Err(error) = mpv.command(&["stop"]) {
+                                tracing::warn!(%error, "stopping an invalid video output failed");
+                            }
+                            event_sink(PlayerEvent::Error(
+                                "Video colour changed and could no longer be verified.".into(),
+                            ));
+                        }
+                    }
+                }
                 Ok(Event::Shutdown) => break 'worker,
                 Ok(_) => {}
                 Err(error) => {
@@ -697,7 +836,20 @@ fn worker_loop(
                 }
             }
         }
-        if poll_now || (loaded && !paused && Instant::now() >= next_progress_poll) {
+        if load_state
+            .pending_load
+            .as_ref()
+            .is_some_and(|load| Instant::now() >= load.deadline)
+            && let Some(load) = load_state.pending_load.take()
+        {
+            let failure = match load.source {
+                Source::ServerSdr => Failure::UnsafeServer,
+                Source::Auto if load.route == Route::Direct => Failure::Stream,
+                _ => Failure::LocalColor,
+            };
+            load.fail(&mpv, failure);
+        }
+        if loaded && (poll_now || (!paused && Instant::now() >= next_progress_poll)) {
             poll_now = false;
             next_progress_poll = Instant::now() + PROGRESS_POLL_INTERVAL;
             if let (Ok(seconds), Ok(duration)) = (mpv.get_f64("time-pos"), mpv.get_f64("duration"))
@@ -752,7 +904,7 @@ fn configure_observers(mpv: &Mpv) -> Result<(), libmpv::Error> {
 /// What the worker carries from one command to the next for the current file.
 #[derive(Default)]
 struct LoadState {
-    /// Set by `Load`, taken by FileLoaded.
+    /// Retained through FileLoaded until a verified PlaybackRestart.
     pending_load: Option<PendingLoad>,
     /// The user chose a subtitle track (or none) since this file loaded, so
     /// a subtitle that finishes downloading later must not override that.
@@ -765,6 +917,7 @@ fn apply_command(
     mpv: &Mpv,
     command: PlayerCommand,
     state: &mut LoadState,
+    slot: &RenderClientSlot,
     event_sink: &impl Fn(PlayerEvent),
 ) -> Result<(), libmpv::Error> {
     let pending_load = &mut state.pending_load;
@@ -780,6 +933,8 @@ fn apply_command(
         }
         PlayerCommand::Load {
             uri,
+            source,
+            checked,
             start_seconds,
             subtitles,
             audio_source_index,
@@ -787,16 +942,30 @@ fn apply_command(
             external_stream_indexes,
         } => {
             state.external_stream_indexes = external_stream_indexes;
-            *pending_load = Some(PendingLoad {
+            slot.set_idle(false);
+            slot.0.visible_entry.store(0, Ordering::Release);
+            *pending_load = None;
+            let software = std::env::var("JELLYBRIDGE_HWDEC").is_ok_and(|v| v == "no");
+            let mut load = PendingLoad {
+                uri,
+                source,
+                checked,
+                software,
+                output: slot.output(),
+                route: Route::first(source, software),
+                entry: -1,
+                deadline: Instant::now(),
                 start_seconds,
                 subtitles,
                 audio_source_index,
                 subtitle_source_index,
-            });
+            };
             state.subtitle_chosen = false;
             // Speed is a global option; like Jellyfin, each item starts at 1x.
             mpv.set_property("speed", Value::Double(1.0))?;
-            mpv.command(&["loadfile", &uri, "replace"])
+            load.open(mpv)?;
+            *pending_load = Some(load);
+            Ok(())
         }
         PlayerCommand::AddSubtitle {
             subtitle,
@@ -838,6 +1007,7 @@ fn apply_command(
             event_sink(read_tracks(mpv, &state.external_stream_indexes));
             Ok(())
         }
+        PlayerCommand::TogglePaused if pending_load.is_some() => Ok(()),
         PlayerCommand::TogglePaused => mpv.command(&["cycle", "pause"]),
         PlayerCommand::SeekRelative(seconds) => {
             mpv.command(&["seek", &seconds.to_string(), "relative+exact"])
@@ -866,6 +1036,8 @@ fn apply_command(
             }
         }
         PlayerCommand::Stop => {
+            *pending_load = None;
+            slot.0.visible_entry.store(0, Ordering::Release);
             log_frame_drops(mpv);
             mpv.command(&["stop"])
         }
@@ -1000,7 +1172,7 @@ fn track_label(id: i64, language: Option<&str>, title: Option<&str>) -> String {
 
 fn finish_load(
     mpv: &Mpv,
-    load: PendingLoad,
+    load: &PendingLoad,
     external_stream_indexes: &[i64],
 ) -> Result<(), libmpv::Error> {
     if load.start_seconds > 0.0 {

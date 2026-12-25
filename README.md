@@ -11,8 +11,7 @@
 JellyBridge looks and works like Jellyfin's own web app, but runs as a real
 desktop program instead of a browser tab. It shows your Home screen about a
 tenth of a second after launch, uses around 120 MB of memory while you browse,
-and plays your files as they are, through [mpv](https://mpv.io), so the server
-never has to transcode.
+and plays original files through [mpv](https://mpv.io).
 
 ## Why JellyBridge
 
@@ -21,8 +20,8 @@ never has to transcode.
   measured, are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 - **Plays your files directly.** mpv decodes H.264, HEVC, AV1, VP9, 10-bit
   and HDR video from the original file, with hardware decoding where your GPU
-  supports it. Your server's CPU stays idle and the picture is never
-  re-encoded.
+  supports it. Colour conversion happens during playback. Your library
+  stays unchanged.
 - **Nothing extra to install.** The packages bring their own player and
   codecs; you do not need to install mpv or FFmpeg.
 - **Familiar.** Pages, cards, menus and settings follow jellyfin-web, so
@@ -59,15 +58,15 @@ Screenshots use Jellyfin's [public demo server](https://demo.jellyfin.org).
 - **Settings** for profile, display, Home sections, playback and subtitle
   appearance, as in jellyfin-web.
 
-JellyBridge is built for video. It does not (yet) offer transcoding for files
-mpv cannot play, Live TV, SyncPlay, casting, offline sync or server
-administration; music and books can be browsed but have no dedicated player.
+JellyBridge is built for video. It does not (yet) offer general transcoding,
+Live TV, SyncPlay, casting, offline sync or server administration. Music and
+books can be browsed but have no dedicated player.
 
 ## Install
 
 Download the file for your system from the
 [Releases page](https://github.com/oddbench-co/jellybridge/releases). Every
-package includes everything playback needs.
+package includes the player or declares it as a dependency.
 
 | System | File | How to install |
 | --- | --- | --- |
@@ -123,10 +122,28 @@ Tested with Jellyfin 10.11 and 12.
 | `Esc` | Leave fullscreen, or leave the player |
 | `Q` | Leave the player |
 
+## Dolby Vision and HDR
+
+JellyBridge checks the stream and the playback window automatically. Normal
+desktop windows use SDR, even on many HDR displays. Linux uses HDR10 output
+only for a confirmed BT.2020 PQ EGL surface with at least 10 bits per colour
+channel. The embedded player cannot signal native Dolby Vision.
+
+The Linux bundle includes FFmpeg's libplacebo filter to apply Dolby Vision
+metadata while playing. This needs a working Vulkan driver even with software
+decoding. System libmpv builds need the same filter and Dolby Vision decoding
+support. A compatible HDR10, HLG or SDR base layer can play if conversion
+fails. Profile 5 has no such base layer.
+
+If local colour handling fails, JellyBridge can request one temporary H.264
+SDR stream from Jellyfin. This requires video transcoding permission, readable
+server tone mapping settings with tone mapping enabled, a recognized HDR
+source and a compatible HLS stream. Playback Info shows when this happens.
+Playback stops with an error if JellyBridge cannot verify a safe route.
+
 ## Troubleshooting
 
-**A video will not play, or the picture is black.** JellyBridge plays the
-original file and never asks the server to transcode. mpv falls back to
+**A video will not play, or the picture is black.** mpv falls back to
 software decoding for formats your GPU cannot decode (10-bit H.264, 4:2:2
 chroma and similar). To rule out hardware decoding, start it with
 `JELLYBRIDGE_HWDEC=no jellybridge`; `JELLYBRIDGE_HWDEC=auto` allows modes the

@@ -26,8 +26,10 @@ chapter navigation, and auto-play-next.
 - macOS arm64 (macOS 13+) and Linux x86_64 (glibc 2.35+).
 - Jellyfin 10.9 minimum, 10.11.11 stable fixture, and a Jellyfin 12 canary.
 - Raw static-source playback through mpv. Jellyfin's DirectPlay recommendation
-  is preferred but never used as a codec/container gate; server transcoding
-  URLs are never followed.
+  is preferred and does not gate codecs or containers. For HDR and Dolby
+  Vision only, failed local rendering can trigger one policy-checked SDR
+  negotiation through the same token-hiding proxy. See the [offscreen
+  colour checks](../../scripts/colour/README.md).
 
 ## Gate artifacts
 

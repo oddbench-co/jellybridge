@@ -2,6 +2,7 @@
 //! loopback proxy, GL render bridge) and Jellyfin playback preparation.
 
 pub mod artwork;
+pub mod color;
 pub mod dns;
 pub mod home_snapshot;
 pub mod keep_awake;

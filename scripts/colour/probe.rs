@@ -180,7 +180,7 @@ fn playback_colours() {
             let mut ended = false;
             for event in rx.try_iter() {
                 match &event {
-                    PlayerEvent::Loaded => loads += 1,
+                    PlayerEvent::Loaded { .. } => loads += 1,
                     PlayerEvent::Ended => ended = true,
                     PlayerEvent::Error(message) => error = Some(message.clone()),
                     _ => {}
