@@ -138,9 +138,15 @@ The Linux bundle includes FFmpeg's libplacebo filter to apply Dolby Vision
 metadata while playing. This needs a working Vulkan driver even with software
 decoding. System libmpv builds need the same filter and Dolby Vision decoding
 support. A compatible HDR10, HLG or SDR base layer can play if conversion
-fails. Profile 5 has no such base layer. For software OpenGL windows up to
-1920×1080, the converter fits the picture within 1080p before transferring
-it back to the CPU. The original video still decodes at full resolution.
+fails. Profile 5 has no such base layer.
+
+The original video always decodes at full resolution. With software OpenGL,
+the converter can fit a large SDR-bound picture within 2048×1152 before the
+transfer back to the CPU, provided the displayed picture fits. It returns
+to native resolution when a larger viewport settles for 350 ms. Hardware
+OpenGL, HDR output and Linux systems reporting a discrete default Vulkan
+device retain native resolution throughout. Device type is a sizing hint.
+Actual throughput depends on the adapter, driver and output size.
 
 If local colour handling fails, JellyBridge can request one temporary H.264
 SDR stream from Jellyfin. This requires video transcoding permission, readable

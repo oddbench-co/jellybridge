@@ -394,6 +394,7 @@ pub enum Value<'a> {
 
 pub enum Event<'a> {
     Shutdown,
+    Idle,
     StartFile(i64),
     FileLoaded,
     /// `MPV_END_FILE_REASON_*`.
@@ -567,10 +568,16 @@ impl Mpv {
             .check(unsafe { (self.api.observe_property)(self.handle(), id, name.as_ptr(), format) })
     }
 
-    /// Turns off `MPV_EVENT_IDLE`, which is deprecated and only ever noise.
-    pub fn disable_deprecated_events(&self) -> Result<(), Error> {
-        self.api
-            .check(unsafe { (self.api.request_event)(self.handle(), EVENT_IDLE, 0) })
+    /// Only 0.37 needs this notification to wait for the old VO to be
+    /// destroyed. END_FILE and idle-active can both precede that teardown.
+    pub fn configure_idle_event(&self) -> Result<(), Error> {
+        self.api.check(unsafe {
+            (self.api.request_event)(
+                self.handle(),
+                EVENT_IDLE,
+                i32::from(self.client_minor() == 2),
+            )
+        })
     }
 
     /// The next event, waiting up to `timeout` seconds (negative: forever).
@@ -586,6 +593,7 @@ impl Mpv {
         }
         Some(Ok(match event.event_id {
             EVENT_SHUTDOWN => Event::Shutdown,
+            EVENT_IDLE => Event::Idle,
             // mpv_event_start_file contains only the playlist entry id.
             EVENT_START_FILE if !event.data.is_null() => {
                 Event::StartFile(unsafe { *event.data.cast::<i64>() })

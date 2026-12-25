@@ -373,9 +373,17 @@ impl RenderHost {
     /// `viewport`. Must run with the window's GL context current.
     pub fn draw(&mut self, gl: &glow::Context, viewport: VideoViewport) -> Result<(), RenderError> {
         self.inspect_window(gl);
-        let compact = software_gl() && viewport.width <= 1920 && viewport.height <= 1080;
-        if self.slot.set_compact(compact) {
-            let _ = self.player.send(PlayerCommand::ViewportChanged);
+        let width = viewport.width.max(1);
+        let height = viewport.height.max(1);
+        let resized = self
+            .target
+            .as_ref()
+            .is_none_or(|target| target.size != (width, height));
+        if resized && software_gl() {
+            self.slot.set_viewport(width, height);
+            if self.slot.visible_entry() != 0 {
+                let _ = self.player.send(PlayerCommand::ViewportChanged);
+            }
         }
         if !self.ensure_mpv()? {
             return Ok(());
@@ -392,14 +400,7 @@ impl RenderHost {
         if mpv.poll() {
             self.frame_pending = true;
         }
-        let width = viewport.width.max(1);
-        let height = viewport.height.max(1);
-
         let state = GlStateGuard::capture(gl);
-        let resized = self
-            .target
-            .as_ref()
-            .is_none_or(|target| target.size != (width, height));
         if resized {
             if let Some(old) = self.target.take() {
                 old.destroy(gl);
@@ -433,7 +434,8 @@ impl RenderHost {
         // fresh render when the worker releases this entry, even if the last
         // draw consumed the frame notification while checking the decoder.
         let entry = self.slot.visible_entry();
-        let redraw = resized || due || (entry != 0 && entry != self.visible_entry);
+        let first = entry != 0 && entry != self.visible_entry;
+        let redraw = resized || due || first;
         if redraw {
             self.frame_pending = false;
             unsafe {
@@ -494,6 +496,9 @@ impl RenderHost {
             gl.color_mask(false, false, false, true);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        if first {
+            let _ = self.player.send(PlayerCommand::FirstFrame(entry));
         }
         Ok(())
     }

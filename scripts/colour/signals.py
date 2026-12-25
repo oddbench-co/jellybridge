@@ -14,6 +14,7 @@ RPU = bytes.fromhex("""
     a000040fa00320a0301c004004000209007fc000450b01000003009fabbe9c80
 """)
 FRAMES = 12
+NUMBERED_FRAMES = 96
 # Linear BT.709 RGB in cd/m². The SDR reference clips highlights at 100.
 BARS = [(0, 0, 0), (4, 4, 4), (80, 80, 80), (1000, 1000, 1000),
         (80, 4, 4), (4, 80, 4), (4, 4, 80), (80, 80, 4)]
@@ -61,16 +62,18 @@ def encode(kind, rgb):
     return round(64 + 876*y), round(512 + 448*(b-y)/(1-kb)), round(512 + 448*(r-y)/(1-kr))
 
 
-def verify(path):
+def verify(path, *, count=None):
+    video_only = ["-select_streams", "v"] if count else []
     data = json.loads(subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_streams", "-show_frames", "-of", "json", path,
+        "ffprobe", "-v", "error", *video_only, "-show_streams", "-show_frames", "-of", "json", path,
     ], timeout=15))
     stream, = data["streams"]
     frames = data["frames"]
     kind = path.stem
+    count = count or FRAMES
     if (stream["codec_name"], stream["profile"], stream["pix_fmt"], len(frames)) != (
-            "hevc", "Main 10", "yuv420p10le", FRAMES):
-        raise ValueError(f"{kind}: expected 12 HEVC Main 10 frames")
+            "hevc", "Main 10", "yuv420p10le", count):
+        raise ValueError(f"{kind}: expected {count} HEVC Main 10 frames")
     if kind in ("dv", "broken"):
         cfg, = [s for s in stream["side_data_list"] if "dv_profile" in s]
         if (cfg["dv_profile"], cfg["rpu_present_flag"], cfg["el_present_flag"],
@@ -93,8 +96,13 @@ def verify(path):
             raise ValueError("missing HDR10 mastering metadata")
 
 
-def generate(work: Path):
-    (work / "rpu.bin").write_bytes(RPU * FRAMES)
+def generate(work: Path, *, numbered=False, resize=False):
+    count = NUMBERED_FRAMES if numbered else FRAMES
+    (work / "rpu.bin").write_bytes(RPU * count)
+    if numbered:
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                        "-t", str(count / 24), "-c:a", "aac", "silent.m4a"],
+                       cwd=work, timeout=15, check=True)
     settings = {
         "sdr": "--colorprim bt709 --transfer bt709 --colormatrix bt709",
         "hdr": "--colorprim bt2020 --transfer smpte2084 --colormatrix bt2020nc "
@@ -104,19 +112,44 @@ def generate(work: Path):
               "--vbv-bufsize 8000 --vbv-maxrate 8000",
     }
     for kind, options in settings.items():
+        if resize and kind != "dv":
+            continue
+        width, height = (3840, 2160) if resize else (256, 128)
         planes = zip(*(encode(kind, rgb) for rgb in order(kind, BARS)))
-        frame = b"".join(
-            b"".join(struct.pack("<H", value) * (width // 8) for value in plane) * (width // 2)
-            for width, plane in zip((256, 128, 128), planes)
-        )
+        # Every frame has the original colour bars at the centre. Numbered
+        # runs also carry the frame index in black/white strips at both edges.
+        black, white = (encode(kind, BARS[i]) for i in (0, 3))
+        parts = []
+        for i, plane in enumerate(planes):
+            w, h = (width, height) if i == 0 else (width // 2, height // 2)
+            band = h // 8 if numbered else 0
+            patches = [struct.pack("<H", sample) * (w // 8) for sample in plane]
+            digits = [struct.pack("<H", sample) * (w // 8) for sample in (black[i], white[i])]
+            parts.append((digits, band, b"".join(patches) * (h - 2 * band)))
         hevc = f"{kind}.hevc"
-        subprocess.run([
-            "x265", "--input", "-", "--output", hevc, "--frames", str(FRAMES),
-            "--input-res", "256x128", "--fps", "12", "--input-depth", "10",
-            "--output-depth", "10", "--crf", "5", "--preset", "ultrafast", "--pools", "none",
-            "--frame-threads", "1", "--no-info", "--log-level", "error", "--no-progress",
-            "--bframes", "0", *options.split(),
-        ], input=frame*FRAMES, cwd=work, check=True, timeout=15)
+        command = [
+            "x265", "--input", "-", "--output", hevc, "--frames", str(count),
+            "--input-res", f"{width}x{height}", "--fps", "24" if numbered else "12",
+            "--input-depth", "10", "--output-depth", "10", "--crf", "5",
+            "--preset", "ultrafast", "--pools", "3" if resize else "none",
+            "--frame-threads", "2" if resize else "1", "--no-info", "--log-level", "error",
+            "--no-progress", "--bframes", "0", *options.split(),
+        ]
+        if numbered:
+            # Stream large frames without allocating a multi-gigabyte clip.
+            with subprocess.Popen(command, cwd=work, stdin=subprocess.PIPE) as encoder:
+                with encoder.stdin as stream:
+                    for index in range(count):
+                        for digits, band, body in parts:
+                            stripe = b"".join(digits[(index >> bit) & 1] for bit in range(8)) * band
+                            stream.write(stripe)
+                            stream.write(body)
+                            stream.write(stripe)
+                if encoder.wait(timeout=15):
+                    raise RuntimeError(f"{kind}: x265 failed")
+        else:
+            subprocess.run(command, input=b"".join(body for _, _, body in parts) * count,
+                           cwd=work, check=True, timeout=15)
         if kind == "dv":
             # Make VUI explicitly unspecified even when x265 stamps IPT-C2.
             subprocess.run([
@@ -125,8 +158,13 @@ def generate(work: Path):
                 "untagged.hevc",
             ], cwd=work, check=True, timeout=15)
             hevc = "untagged.hevc"
-        subprocess.run(["mkvmerge", "-q", "-o", f"{kind}.mkv", hevc],
+        audio = ["silent.m4a"] if numbered else []
+        subprocess.run(["mkvmerge", "-q", "-o", f"{kind}.mkv", hevc, *audio],
                        cwd=work, check=True, timeout=15)
+        if numbered:
+            verify(work / f"{kind}.mkv", count=count)
+    if numbered:
+        return
     # Keep the container record, remove every RPU NAL. The IPT pixels alone
     # are not a usable SDR or HDR10 fallback.
     subprocess.run(["ffmpeg", "-v", "error", "-i", "dv.mkv", "-c", "copy",

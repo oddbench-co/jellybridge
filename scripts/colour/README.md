@@ -9,6 +9,9 @@ python3 scripts/colour/check.py --reference-only
 python3 scripts/colour/check.py --hwdec auto-copy
 python3 scripts/colour/check.py --fallback
 python3 scripts/colour/check.py --failures
+python3 scripts/colour/check.py --switch
+python3 scripts/colour/check.py --presentation
+python3 scripts/colour/check.py --resize --hwdec auto-copy
 ```
 
 Use Python 3.10+, the pinned Rust toolchain with the locked crates cached,
@@ -58,13 +61,33 @@ even when the rendered output looks like SDR. Fixtures with silent AAC
 exercise video-filter failure while the audio track can still play. Only
 the file with verified raw metadata may proceed to the SDR rendition.
 
+## Switching and frame counts
+
+`--switch` plays same-size Main10 HDR10 and SDR clips in both orders to
+EOF. It checks every sampled draw, including an HDR clip without server
+hints and a second SDR switch on one player. This also runs on older
+libmpv builds without the Dolby Vision filter.
+
+`--presentation` adds silent AAC and a binary picture number at the top
+and bottom of each 256×128 SDR, Profile 5 and HDR10 frame. The probe reads
+the numbers from the final blit. It requires IDs 0 through 95 in order
+at 24 fps by the end event. Repainting an already seen picture does not
+advance the count. The centre bars still use the standard colour tests.
+
+`--resize` uses the same checks with 3840×2160 Profile 5 and alternates
+between 1920×1080 and 1921×1080 six times at 250 ms intervals. It requires
+all steps, a maximum 150 ms between different pictures, null audio output,
+zero VO and decoder drops, and A/V differences below 150 ms overall and
+80 ms over the final 20 samples. This is a throughput test. Run it on an
+otherwise idle machine with a suitable Vulkan device, and report any drops.
+
 ## What runs
 
 The runner adds a test module to a temporary copy of the binary crate under
 `target/` and builds it with `scripts/cargo-env.sh test --locked --offline`.
 Only the build cache in `target/colour-probe/` persists. The probe has a
-fresh home, temporary and config directories, no desktop display, no audio
-and software decoding by default. It loads the system libmpv by default. No account or media
+fresh home, temporary and config directories, no desktop display, a null audio
+output and software decoding by default. It loads the system libmpv by default. No account or media
 is needed. A loopback HTTP fixture supplies Jellyfin responses and
 serves static streams for the standard sequence. It uses [Jellyfin's integer DV flags](https://github.com/jellyfin/jellyfin/blob/master/MediaBrowser.Model/Entities/MediaStream.cs).
 

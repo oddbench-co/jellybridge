@@ -40,7 +40,7 @@ unsafe extern "C" {
     fn eglTerminate(d: Handle) -> u32;
 }
 
-fn offscreen() -> (Handle, glow::Context) {
+fn offscreen(resize: bool) -> (Handle, glow::Context) {
     // SAFETY: EGL 1.5, sentinel-terminated lists, no shared context. The caller
     // keeps the context current on this thread until after RenderHost teardown.
     unsafe {
@@ -62,6 +62,11 @@ fn offscreen() -> (Handle, glow::Context) {
         );
         assert_eq!(n, 1);
         let dims = [0x3057, SIZE.width, 0x3056, SIZE.height, 0x3038];
+        let dims = if resize {
+            [0x3057, 1921, 0x3056, 1080, 0x3038]
+        } else {
+            dims
+        };
         let surface = eglCreatePbufferSurface(d, config, dims.as_ptr());
         let ctx = eglCreateContext(d, config, null_mut(), null());
         assert!(!surface.is_null() && !ctx.is_null());
@@ -82,14 +87,16 @@ fn offscreen() -> (Handle, glow::Context) {
     }
 }
 
-fn read_bars(gl: &glow::Context) -> [[u8; 3]; 8] {
-    // SAFETY: read back the final blit, one 256-pixel RGBA scanline.
-    let mut row = [0u8; 256 * 4];
+fn read_bars(gl: &glow::Context, view: VideoViewport, y: i32) -> [[u8; 3]; 8] {
+    // Read the final window blit. In the 1921-wide case the 16:9 image
+    // stays 1920 pixels wide with a one-pixel side margin.
+    let mut row = vec![0u8; view.width as usize * 4];
+    // SAFETY: the pbuffer covers the full viewport and the row is RGBA8.
     unsafe {
         gl.read_pixels(
             0,
-            64,
-            SIZE.width,
+            y,
+            view.width,
             1,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
@@ -98,7 +105,7 @@ fn read_bars(gl: &glow::Context) -> [[u8; 3]; 8] {
         assert_eq!(gl.get_error(), glow::NO_ERROR);
     }
     std::array::from_fn(|i| {
-        let offset = (32 * i + 16) * 4;
+        let offset = view.width as usize * (2 * i + 1) / 16 * 4;
         row[offset..offset + 3].try_into().unwrap()
     })
 }
@@ -114,7 +121,10 @@ fn playback_colours() {
         .enable_all()
         .build()
         .unwrap();
-    let (d, gl) = offscreen();
+    let resize = std::env::var_os("FIXTURE_RESIZE").is_some();
+    let numbered = std::env::var_os("FIXTURE_NUMBERED").is_some();
+    let to_end = numbered || std::env::var_os("FIXTURE_EOF").is_some();
+    let (d, gl) = offscreen(resize);
     render::note_gl_vendor(&gl);
     let (events, rx) = mpsc::channel();
     let (slot, worker) = create_player(move |event| events.send(event).unwrap()).unwrap();
@@ -150,7 +160,7 @@ fn playback_colours() {
         refresh: Default::default(),
     };
     let mut host = RenderHost::new(
-        slot,
+        slot.clone(),
         worker.command_sender(),
         NativeDisplay::None,
         Arc::new(|| {}),
@@ -158,12 +168,18 @@ fn playback_colours() {
     );
     let mut results = Vec::new();
     for id in std::env::var("FIXTURE_ITEMS").unwrap().split(',') {
+        let previous = slot.visible_entry();
         state.message.clear();
         playback::play_item_by_id(&context, id.to_owned());
         let start = Instant::now();
         let mut loads = 0;
         let mut frames = Vec::new();
         let mut error = None;
+        let mut stamps = Vec::new();
+        let mut start_draw: Option<Instant> = None;
+        let mut swaps = 0;
+        let mut view = SIZE;
+        let finished;
         loop {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
@@ -175,6 +191,7 @@ fn playback_colours() {
             // Preparation can surface a failure before mpv receives a Load.
             if !state.message.is_empty() && state.message == state.player.status {
                 error = Some(state.message.clone());
+                finished = false;
                 break;
             }
             let mut ended = false;
@@ -188,17 +205,42 @@ fn playback_colours() {
                 crate::ui::player::apply_player_event(&mut state, event, &context.player_tracks);
             }
             let before = render::VIDEO_FRAMES.load(Ordering::Relaxed);
-            host.draw(&gl, SIZE).unwrap();
-            if loads > 0 && render::VIDEO_FRAMES.load(Ordering::Relaxed) != before {
-                frames.push(read_bars(&gl));
+            if resize {
+                let ms = start_draw.map_or(0, |t| t.elapsed().as_millis());
+                let step = [650, 900, 1150, 1400, 1650, 1900];
+                if swaps < step.len() && ms >= step[swaps] {
+                    swaps += 1;
+                }
+                view.width = 1920 + (swaps % 2) as i32;
+                view.height = 1080;
             }
-            if frames.len() >= 5 || ended || error.is_some() {
+            host.draw(&gl, view).unwrap();
+            // The first verified draw can win the race with delivery of
+            // Loaded. Count it, but never a redraw of the preceding item.
+            let entry = slot.visible_entry();
+            if entry != 0
+                && entry != previous
+                && render::VIDEO_FRAMES.load(Ordering::Relaxed) != before
+            {
+                frames.push(read_bars(&gl, view, view.height / 2));
+                if numbered {
+                    let elapsed = start_draw.get_or_insert_with(Instant::now).elapsed();
+                    let strip = read_bars(&gl, view, view.height / 16);
+                    let stamp = strip
+                        .iter()
+                        .enumerate()
+                        .fold(0u8, |id, (bit, rgb)| id | (u8::from(rgb[0] > 110) << bit));
+                    stamps.push((elapsed.as_millis(), stamp, swaps));
+                }
+            }
+            if (!to_end && frames.len() >= 5) || ended || error.is_some() {
+                finished = ended;
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         results
-            .push(serde_json::json!({"id": id, "loads": loads, "frames": frames, "error": error}));
+            .push(serde_json::json!({"id": id, "loads": loads, "frames": frames, "error": error, "stamps": stamps, "ended": finished}));
     }
     context.player_sender.send(PlayerCommand::Stop).unwrap();
     playback::stop_remote_playback(&context);

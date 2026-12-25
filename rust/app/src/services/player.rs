@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::color::{Failure, Frame, Output, Route, Source};
+use super::color::{Failure, Frame, Output, Picture, Route, Source};
 use super::libmpv::{
     self, END_FILE_REASON_EOF, END_FILE_REASON_ERROR, Event, Mpv, Value, mpv_handle,
 };
@@ -33,6 +33,8 @@ pub enum PlayerCommand {
     /// server round trips instead of following them. A no-op once built.
     Prepare,
     ViewportChanged,
+    /// The window blitted this verified entry while its clock was paused.
+    FirstFrame(i64),
     Load {
         uri: String,
         source: Source,
@@ -225,7 +227,7 @@ struct SlotInner {
     // Zero until the decoder and filter output for an entry are verified.
     visible_entry: AtomicI64,
     output: Mutex<Output>,
-    compact: AtomicBool,
+    viewport: Mutex<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -291,12 +293,12 @@ impl RenderClientSlot {
         *self.0.output.lock().unwrap_or_else(|e| e.into_inner()) = output;
     }
 
-    pub fn set_compact(&self, compact: bool) -> bool {
-        self.0.compact.swap(compact, Ordering::AcqRel) != compact
+    pub fn set_viewport(&self, width: i32, height: i32) {
+        *self.0.viewport.lock().unwrap_or_else(|e| e.into_inner()) = (width, height);
     }
 
-    fn compact(&self) -> bool {
-        self.0.compact.load(Ordering::Acquire)
+    fn viewport(&self) -> (i32, i32) {
+        *self.0.viewport.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn output(&self) -> Output {
@@ -564,11 +566,30 @@ struct ActiveVideo {
     software: bool,
     output: Output,
     compact: bool,
+    picture: Option<Picture>,
+    resize_at: Option<Instant>,
 }
 
 impl ActiveVideo {
-    fn resize(&mut self, mpv: &Mpv, compact: bool) {
-        if self.route.reshape() && self.output != Output::Hdr10 && self.compact != compact {
+    fn viewport_changed(&mut self, viewport: (i32, i32), aspect: AspectMode) {
+        // A graph rebuild also reopens the Vulkan device. Coalesce changes
+        // while the window manager is dragging, including during pause.
+        self.resize_at = self
+            .picture
+            .filter(|picture| picture.fits(viewport, aspect == AspectMode::Auto) != self.compact)
+            .map(|_| Instant::now() + Duration::from_millis(350));
+    }
+
+    fn resize_if_due(&mut self, mpv: &Mpv, viewport: (i32, i32), aspect: AspectMode) {
+        if !self.resize_at.is_some_and(|time| Instant::now() >= time) {
+            return;
+        }
+        self.resize_at = None;
+        let Some(picture) = self.picture else {
+            return;
+        };
+        let compact = picture.fits(viewport, aspect == AspectMode::Auto);
+        if self.compact != compact {
             let filter = Route::filter(self.output, compact);
             match mpv.command(&["vf", "set", &filter]) {
                 Ok(()) => self.compact = compact,
@@ -582,6 +603,7 @@ struct PendingLoad {
     uri: String,
     source: Source,
     health: StreamHealth,
+    picture: Option<Picture>,
     compact: bool,
     route: Route,
     software: bool,
@@ -647,8 +669,11 @@ fn worker_loop(
     // mpv has an event or `PlayerSender` wakes it for a command.
     let mut loaded = false;
     let mut current_entry = None;
+    let mut waiting_for_draw = None;
     let mut active_color: Option<ActiveVideo> = None;
     let mut paused = false;
+    let mut eof = false;
+    let mut ended = false;
     let mut poll_now = false;
     let mut stats = false;
     let mut next_progress_poll = Instant::now();
@@ -662,9 +687,23 @@ fn worker_loop(
                         break 'worker;
                     }
                 }
+                Ok(PlayerCommand::FirstFrame(entry)) => {
+                    if loaded && waiting_for_draw == Some(entry) {
+                        waiting_for_draw = None;
+                        if let Err(error) = mpv.set_property("pause", Value::Flag(false)) {
+                            event_sink(PlayerEvent::Error(format!(
+                                "could not start video: {error}"
+                            )));
+                        }
+                    }
+                }
+                Ok(PlayerCommand::TogglePaused) if waiting_for_draw.is_some() => {
+                    waiting_for_draw = None;
+                    event_sink(PlayerEvent::Paused(true));
+                }
                 Ok(PlayerCommand::ViewportChanged) => {
                     if loaded && let Some(video) = &mut active_color {
-                        video.resize(&mpv, slot.compact());
+                        video.viewport_changed(slot.viewport(), load_state.aspect);
                     }
                 }
                 Ok(PlayerCommand::Stats(enabled)) => {
@@ -674,9 +713,18 @@ fn worker_loop(
                 Ok(command) => {
                     if matches!(command, PlayerCommand::Load { .. } | PlayerCommand::Stop) {
                         loaded = false;
+                        active_color = None;
+                        waiting_for_draw = None;
+                        eof = false;
+                        ended = false;
                         poll_now = false;
                         // A new item starts with Playback Info closed.
                         stats = false;
+                    }
+                    if let PlayerCommand::SetAspect(aspect) = &command
+                        && let Some(video) = &mut active_color
+                    {
+                        video.viewport_changed(slot.viewport(), *aspect);
                     }
                     if let Err(error) =
                         apply_command(&mpv, command, &mut load_state, slot, event_sink)
@@ -707,9 +755,26 @@ fn worker_loop(
         } else {
             -1.0
         };
+        if loaded && let Some(at) = active_color.as_ref().and_then(|video| video.resize_at) {
+            let remaining = at.saturating_duration_since(Instant::now()).as_secs_f64();
+            if timeout < 0. || timeout > remaining {
+                timeout = remaining;
+            }
+        }
         while let Some(event) = mpv.wait_event(timeout) {
             timeout = 0.0;
             match event {
+                Ok(Event::Idle) => {
+                    if let Some(load) = load_state.pending_load.as_mut()
+                        && load.entry == -1
+                        && let Err(error) = load.open(&mpv)
+                    {
+                        tracing::warn!(%error, "could not load after resetting the video output");
+                        if let Some(load) = load_state.pending_load.take() {
+                            load.fail(&mpv, Failure::Stream);
+                        }
+                    }
+                }
                 Ok(Event::StartFile(entry)) => current_entry = Some(entry),
                 Ok(Event::FileLoaded) => {
                     if let Some(load) = &load_state.pending_load
@@ -740,7 +805,15 @@ fn worker_loop(
                                 load.fail(&mpv, failure);
                                 continue;
                             }
-                            load.compact = slot.compact();
+                            if next.reshape() && !load.route.reshape() {
+                                load.picture = Picture::scalable(&mpv, load.output);
+                                load.compact = load.picture.is_some_and(|picture| {
+                                    picture.fits(
+                                        slot.viewport(),
+                                        load_state.aspect == AspectMode::Auto,
+                                    )
+                                });
+                            }
                             load.route = next;
                             if let Err(error) = load.open(&mpv) {
                                 tracing::warn!(%error, "local colour conversion unavailable");
@@ -756,9 +829,7 @@ fn worker_loop(
                         }
                         Ok(None) => {}
                     }
-                    if load.checked.is_closed()
-                        || mpv.set_property("pause", Value::Flag(false)).is_err()
-                    {
+                    if load.checked.is_closed() {
                         load.fail(&mpv, Failure::Stream);
                         continue;
                     }
@@ -769,10 +840,20 @@ fn worker_loop(
                         output: load.output,
                         software: load.software,
                         compact: load.compact,
+                        picture: if load.route.reshape() {
+                            load.picture
+                        } else {
+                            None
+                        },
+                        resize_at: None,
                     };
-                    video.resize(&mpv, slot.compact());
+                    video.viewport_changed(slot.viewport(), load_state.aspect);
                     active_color = Some(video);
                     poll_now = true;
+                    // An early unpause queues picture 1 before the verified
+                    // redraw of picture 0. Start audio and video only when
+                    // the window has copied this entry's first picture.
+                    waiting_for_draw = Some(load.entry);
                     slot.0.visible_entry.store(load.entry, Ordering::Release);
                     let _ = load.checked.send(Ok(()));
                     event_sink(PlayerEvent::Loaded {
@@ -875,14 +956,12 @@ fn worker_loop(
                 }
                 Ok(Event::PropertyChange {
                     name: "eof-reached",
-                    value: Some(Value::Flag(true)),
-                }) => {
-                    if !loaded || load_state.pending_load.is_some() {
-                        continue;
+                    value: Some(Value::Flag(reached)),
+                }) if loaded => {
+                    eof = reached;
+                    if !reached {
+                        ended = false;
                     }
-                    tracing::info!("libmpv reached the end of the media");
-                    log_frame_drops(&mpv);
-                    event_sink(PlayerEvent::Ended);
                 }
                 // A seek or decoder reconfiguration must not silently drop
                 // the filter or switch an SDR rendition to an HDR stream.
@@ -918,6 +997,15 @@ fn worker_loop(
                 }
             }
         }
+        // eof-reached means that decoding is done. One scheduled frame
+        // and buffered audio can remain. keep-open pauses after the output
+        // has drained. Don't let autoplay replace that last frame early.
+        if loaded && waiting_for_draw.is_none() && eof && paused && !ended {
+            ended = true;
+            tracing::info!("libmpv reached the end of the media");
+            log_frame_drops(&mpv);
+            event_sink(PlayerEvent::Ended);
+        }
         if load_state
             .pending_load
             .as_ref()
@@ -925,6 +1013,12 @@ fn worker_loop(
             && let Some(load) = load_state.pending_load.take()
         {
             load.fail(&mpv, Failure::Timeout);
+        }
+        if loaded
+            && let Some(video) = &mut active_color
+            && video.resize_at.is_some()
+        {
+            video.resize_if_due(&mpv, slot.viewport(), load_state.aspect);
         }
         if loaded && (poll_now || (!paused && Instant::now() >= next_progress_poll)) {
             poll_now = false;
@@ -967,7 +1061,7 @@ fn worker_loop(
 }
 
 fn configure_observers(mpv: &Mpv) -> Result<(), libmpv::Error> {
-    mpv.disable_deprecated_events()?;
+    mpv.configure_idle_event()?;
     mpv.observe_flag("pause", 1)?;
     mpv.observe_double("volume", 2)?;
     mpv.observe_string("hwdec-current", 3)?;
@@ -981,6 +1075,7 @@ fn configure_observers(mpv: &Mpv) -> Result<(), libmpv::Error> {
 /// What the worker carries from one command to the next for the current file.
 #[derive(Default)]
 struct LoadState {
+    aspect: AspectMode,
     /// Retained through FileLoaded until a verified PlaybackRestart.
     pending_load: Option<PendingLoad>,
     /// The user chose a subtitle track (or none) since this file loaded, so
@@ -999,7 +1094,10 @@ fn apply_command(
 ) -> Result<(), libmpv::Error> {
     let pending_load = &mut state.pending_load;
     match command {
-        PlayerCommand::Prepare | PlayerCommand::Stats(_) | PlayerCommand::ViewportChanged => Ok(()),
+        PlayerCommand::Prepare
+        | PlayerCommand::Stats(_)
+        | PlayerCommand::FirstFrame(_)
+        | PlayerCommand::ViewportChanged => Ok(()),
         PlayerCommand::Configure(options) => {
             for (name, value) in options {
                 if let Err(error) = mpv.set_property(name, Value::Str(&value)) {
@@ -1028,7 +1126,8 @@ fn apply_command(
                 uri,
                 source,
                 health,
-                compact: slot.compact(),
+                compact: false,
+                picture: None,
                 checked,
                 software,
                 output: slot.output(),
@@ -1043,7 +1142,15 @@ fn apply_command(
             state.subtitle_chosen = false;
             // Speed is a global option; like Jellyfin, each item starts at 1x.
             mpv.set_property("speed", Value::Double(1.0))?;
-            load.open(mpv)?;
+            // API 2.2 reuses stale colour parameters on a same-size
+            // replace. Stop and pump normally until IDLE has torn down
+            // the VO, keeping the render context and worker alive.
+            if mpv.client_minor() == 2 && mpv.get_i64("playlist/0/id").is_ok() {
+                mpv.command(&["stop"])?;
+                load.deadline = Instant::now() + Duration::from_secs(5);
+            } else {
+                load.open(mpv)?;
+            }
             *pending_load = Some(load);
             Ok(())
         }
@@ -1103,6 +1210,7 @@ fn apply_command(
             mpv.set_property("speed", Value::Double(speed.clamp(0.25, 4.0)))
         }
         PlayerCommand::SetAspect(mode) => {
+            state.aspect = mode;
             let (keep_aspect, panscan) = mode.mpv_properties();
             mpv.set_property("keepaspect", Value::Flag(keep_aspect))?;
             mpv.set_property("panscan", Value::Double(panscan))

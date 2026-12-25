@@ -119,6 +119,72 @@ pub enum Output {
     Hdr10,
 }
 
+// Allow modest resizing around a 1080p window without recreating the
+// Vulkan filter. The max dimension is a processing budget, not an
+// assumption about the display or the source's native resolution.
+const COMPACT_WIDTH: i64 = 2048;
+const COMPACT_HEIGHT: i64 = 1152;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Picture {
+    width: i64,
+    height: i64,
+    display_width: i64,
+    display_height: i64,
+}
+
+impl Picture {
+    // Read before filtering. MPV's display dimensions account for the
+    // stream's pixel aspect ratio, unlike the stored image dimensions.
+    pub fn scalable(mpv: &Mpv, output: Output) -> Option<Self> {
+        if output == Output::Hdr10 || !super::render::software_gl() {
+            return None;
+        }
+        let picture = Self {
+            width: mpv.get_i64("video-params/w").ok()?,
+            height: mpv.get_i64("video-params/h").ok()?,
+            display_width: mpv.get_i64("video-params/dw").ok()?,
+            display_height: mpv.get_i64("video-params/dh").ok()?,
+        };
+        picture.scale()?;
+        #[cfg(target_os = "linux")]
+        if super::vulkan::prefer_native_size() {
+            return None;
+        }
+        Some(picture)
+    }
+
+    fn scale(self) -> Option<f64> {
+        if self.width <= 0
+            || self.height <= 0
+            || self.display_width <= 0
+            || self.display_height <= 0
+        {
+            return None;
+        }
+        let scale = (COMPACT_WIDTH as f64 / self.width as f64)
+            .min(COMPACT_HEIGHT as f64 / self.height as f64);
+        (scale < 1.).then_some(scale)
+    }
+
+    pub fn fits(self, (width, height): (i32, i32), letterbox: bool) -> bool {
+        let Some(scale) = self.scale() else {
+            return false;
+        };
+        let fits_width = f64::from(width) <= (self.display_width as f64 * scale).round();
+        let fits_height = f64::from(height) <= (self.display_height as f64 * scale).round();
+        // In fit mode only the limiting axis needs to fit. Zoom and
+        // stretch can use the entire viewport along both axes.
+        width > 0
+            && height > 0
+            && if letterbox {
+                fits_width || fits_height
+            } else {
+                fits_width && fits_height
+            }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Direct,
@@ -254,14 +320,20 @@ impl Route {
         };
         // With a software GL window the converted frames cross back to
         // host memory and through a CPU renderer. Scale in libplacebo AFTER
-        // decoding the full source, only when the viewport fits in 1080p.
+        // decoding the full source, only when the displayed picture fits the smaller conversion.
         let size = if compact && output != Output::Hdr10 {
-            ":w='min(iw,1920)':h='min(ih,1080)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            format!(
+                ":w='min(iw,{COMPACT_WIDTH})':h='min(ih,{COMPACT_HEIGHT})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            )
         } else {
-            ""
+            String::new()
         };
+        // mpv passes zero-duration AVFrames. buffersrc then closes at
+        // the last PTS, which libplacebo treats as an exclusive bound.
+        // Advance the coincident EOF by one timebase tick (1 us), leaving
+        // normal frame timestamps and variable frame rates intact.
         format!(
-            "lavfi=[sidedata=mode=select:type=DOVI_METADATA,libplacebo=apply_dolbyvision=1:format={format}:range=tv:{color}{size}]"
+            "lavfi=[sidedata=mode=select:type=DOVI_METADATA,setpts='PTS+eq(PTS,PREV_INPTS)',libplacebo=apply_dolbyvision=1:format={format}:range=tv:{color}{size}]"
         )
     }
 
@@ -396,6 +468,15 @@ impl Route {
             Self::CompatibleBase if !compatible || frame.out_matrix == "dolbyvision" => {
                 return fallback();
             }
+            // Before the renderer, an unfiltered frame must still carry
+            // the decoder's known transfer. In particular 0.37 can retain
+            // the previous item's HDR output on a same-size SDR stream.
+            Self::Direct
+                if matches!(frame.transfer.as_str(), "pq" | "hlg" | "bt.1886" | "srgb")
+                    && frame.transfer != frame.out_transfer =>
+            {
+                return Err(Failure::StaleOutput);
+            }
             Self::Direct
                 if source == Source::Hdr && matches!(frame.transfer.as_str(), "" | "auto") =>
             {
@@ -415,6 +496,8 @@ pub enum Failure {
     Startup(String),
     #[error("This version of libmpv could not identify the colour of the 10-bit HEVC stream.")]
     UnknownColor,
+    #[error("The video output retained a different colour transfer from the decoded video.")]
+    StaleOutput,
     #[error(
         "Dolby Vision or HDR conversion failed and Jellyfin could not confirm an SDR transcode."
     )]
@@ -463,6 +546,53 @@ mod tests {
             out_primaries: "bt.709".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn stale_transfer_must_not_reach_the_window_or_trigger_a_transcode() {
+        for (transfer, other) in [("bt.1886", "pq"), ("pq", "bt.1886"), ("hlg", "pq")] {
+            let frame = Frame {
+                profile: None,
+                matrix: "bt.709".into(),
+                transfer: transfer.into(),
+                out_transfer: other.into(),
+                ..mapped()
+            };
+            assert_eq!(
+                Route::Direct.verify(Source::Auto, &frame, Output::Sdr, false),
+                Err(Failure::StaleOutput)
+            );
+        }
+    }
+
+    #[test]
+    fn conversion_size_depends_on_the_displayed_picture() {
+        let uhd = Picture {
+            width: 3840,
+            height: 2160,
+            display_width: 3840,
+            display_height: 2160,
+        };
+        assert!(uhd.fits((1921, 1080), true));
+        assert!(uhd.fits((2049, 1152), true));
+        assert!(!uhd.fits((2049, 1152), false));
+        assert!(!uhd.fits((2050, 1154), true));
+        assert!(!uhd.fits((3840, 2160), true));
+        assert!(!uhd.fits((0, 0), true));
+
+        let anamorphic = Picture {
+            display_width: 2880,
+            ..uhd
+        };
+        assert!(!anamorphic.fits((1600, 1200), true));
+        assert!(anamorphic.fits((1536, 1200), true));
+        let hd = Picture {
+            width: 1920,
+            height: 1080,
+            display_width: 1920,
+            display_height: 1080,
+        };
+        assert!(!hd.fits((256, 128), true));
     }
 
     #[test]
@@ -596,7 +726,7 @@ mod tests {
     fn only_a_small_software_viewport_limits_the_converted_sdr_frame() {
         for route in [Route::ReshapeCopy, Route::ReshapeSoftware] {
             let small = route.options(Output::Sdr, true);
-            assert!(small.contains("min(iw,1920)") && small.contains("min(ih,1080)"));
+            assert!(small.contains("min(iw,2048)") && small.contains("min(ih,1152)"));
             assert!(small.contains("force_original_aspect_ratio=decrease"));
             assert!(!route.options(Output::Sdr, false).contains(":w="));
             assert!(!route.options(Output::Hdr10, true).contains(":w="));

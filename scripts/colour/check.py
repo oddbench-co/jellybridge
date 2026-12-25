@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -178,6 +179,44 @@ def fallback_segments(work):
     return {key: (work / f"{key}.ts").read_bytes() for key in ("fallback", "unsafe")}
 
 
+def resize_stats(path, done, stats):
+    # mpv's IPC socket is relative to the probe's private temporary home.
+    # A final snapshot alone misses counts that reset when a filter reopens.
+    with socket.socket(socket.AF_UNIX) as conn:
+        while not done.is_set():
+            try:
+                conn.connect(str(path))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                done.wait(0.01)
+        else:
+            return
+        try:
+            for index, name in enumerate(stats):
+                request = {"command": ["observe_property", index, name]}
+                conn.sendall((json.dumps(request) + "\n").encode())
+            with conn.makefile("rb") as stream:
+                for line in stream:
+                    msg = json.loads(line)
+                    if msg.get("name") in stats and msg.get("data") is not None:
+                        stats[msg["name"]].append(msg["data"])
+        except ConnectionResetError:
+            pass  # the test process exited
+
+
+def check_resize_stats(stats):
+    sync = [abs(v) * 1000 for v in stats["avsync"]]
+    if "null" not in stats["current-ao"] or len(sync) < 24:
+        raise SystemExit("Missing audio timing samples")
+    print(f"Peak A/V difference {max(sync):.1f} ms, last 20 samples {max(sync[-20:]):.1f} ms")
+    if max(sync) > 150 or max(sync[-20:]) > 80:
+        raise SystemExit("Playback lost sync during resize")
+    for name in ("frame-drop-count", "decoder-frame-drop-count"):
+        values = stats[name]
+        if not values or max(values) != 0:
+            raise SystemExit(f"{name}: expected zero throughout, observed {values}")
+
+
 def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
     env = env.copy()
     with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
@@ -190,11 +229,18 @@ def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
                               "disconnect", "invalid", "knownsdr"):
                 env["VK_DRIVER_FILES"] = env["VK_ICD_FILENAMES"] = str(work / "absent.json")
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        monitor = None
         try:
             env.update(JELLYBRIDGE_HWDEC=hwdec, JELLYBRIDGE_MUTE="1",
                        JELLYBRIDGE_MPV_OPTIONS="gpu-hwdec-interop=no",
                        FIXTURE_PORT=str(server.server_port), FIXTURE_ITEMS=",".join(items))
             (work / "results.json").unlink(missing_ok=True)
+            if "FIXTURE_RESIZE" in env:
+                env["JELLYBRIDGE_MPV_OPTIONS"] += ",input-ipc-server=stats.sock"
+                done = threading.Event()
+                stats = {k: [] for k in ("current-ao", "avsync", "frame-drop-count", "decoder-frame-drop-count")}
+                monitor = threading.Thread(target=resize_stats, args=(work / "stats.sock", done, stats), daemon=True)
+                monitor.start()
             probe = subprocess.run([binary, "--exact", "probe::playback_colours", "--nocapture"],
                                    cwd=work, env=env, timeout=90, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
@@ -204,7 +250,12 @@ def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
                 if "Offscreen GL:" in line or "libmpv loaded ms=" in line or "checking decoded" in line:
                     print(line)
         finally:
+            if monitor:
+                done.set()
+                monitor.join(timeout=2)
             server.shutdown()
+    if monitor:
+        check_resize_stats(stats)
     if server.unexpected:
         raise SystemExit(f"Unexpected requests: {server.unexpected}")
     return json.loads((work / "results.json").read_text()), server.hits
@@ -269,6 +320,38 @@ def verify_playback(results, hits):
     if errors:
         raise SystemExit("FAILED\n" + "\n".join(errors))
     print("PASS: JellyBridge rendered the SDR, HDR10 and Profile 5 sequence on the SDR surface.")
+
+
+def verify_sequence(work, binary, env, hwdec, items, *, numbered=False, resize=False):
+    results, hits = play(work, binary, env, items, hwdec)
+    if [row["id"] for row in results] != list(items):
+        raise SystemExit("Missing or reordered results")
+    errors = []
+    for row in results:
+        item, frames = row["id"], row["frames"]
+        kind = items[item]
+        if (row["error"] or row["loads"] != 1 or not row["ended"] or len(frames) < 4
+                or hits[item, "info"] != 1 or hits[item, "stream"] != (2 if kind == "dv" else 1)):
+            errors.append(f"{item}: unexpected playback or retries ({row['error']}, {hits})")
+        bad = [i for i, bars in enumerate(frames) if colours(kind, signals.order(kind, bars))]
+        if bad:
+            errors.append(f"{item}: wrong colour on draws {bad}")
+        print(f"{item}: {len(frames)} draws, {len(bad)} wrong colours, ended={row['ended']}")
+        if numbered:
+            stamps = row["stamps"]
+            # Redrawing the current picture on resize or pause is valid.
+            unique = [n for i, (_, n, _) in enumerate(stamps) if i == 0 or n != stamps[i-1][1]]
+            if unique != list(range(signals.NUMBERED_FRAMES)):
+                errors.append(f"{item}: missing or out-of-order pictures {unique}")
+            times = [ms for i, (ms, n, _) in enumerate(stamps) if i == 0 or n != stamps[i-1][1]]
+            gap = max((b - a for a, b in zip(times, times[1:])), default=0)
+            steps = sorted({step for _, _, step in stamps})
+            print(f"{item}: {len(unique)} distinct pictures, max gap {gap} ms, viewport steps {steps}")
+            if resize and (steps != list(range(7)) or gap > 150):
+                errors.append(f"{item}: missed a resize or stalled")
+    if errors:
+        raise SystemExit("FAILED\n" + "\n".join(errors))
+    print("PASS: direct playback, correct colours on every sampled draw and expected presentation.")
 
 
 def verify_fallback(results, hits):
@@ -423,13 +506,17 @@ def main():
                        help="validate signals separately using mpv gpu-next under Xvfb")
     modes.add_argument("--fallback", action="store_true", help="disable Vulkan and exercise Jellyfin SDR fallback")
     modes.add_argument("--failures", action="store_true", help="inject local and server fallback failures")
+    modes.add_argument("--switch", action="store_true", help="play same-size HDR10 and SDR in both orders to EOF")
+    modes.add_argument("--presentation", action="store_true", help="check 96 numbered frames with audio through EOF")
+    modes.add_argument("--resize", action="store_true", help="oscillate a full-size viewport during numbered 4K playback")
     parser.add_argument("--lib-dir", type=Path, help="directory with the libmpv.so.2 to test")
     parser.add_argument("--hwdec", choices=("no", "auto-copy"), default="no")
     args = parser.parse_args()
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
         work = Path(directory)
-        signals.generate(work)
+        numbered = args.presentation or args.resize
+        signals.generate(work, numbered=numbered, resize=args.resize)
         vendor = work / "mesa.json"
         vendor.write_text(json.dumps({"file_format_version": "1.0.0",
                                       "ICD": {"library_path": "libEGL_mesa.so.0"}}))
@@ -444,6 +531,18 @@ def main():
             env["LD_LIBRARY_PATH"] = str(lib_dir)
         if args.reference_only:
             reference(work, env)
+        elif args.switch:
+            env["FIXTURE_EOF"] = "1"
+            binary = build(work)
+            for items in ({"hdr": "hdr", "sdr": "sdr", "blind": "hdr", "again": "sdr"},
+                          {"sdr": "sdr", "hdr": "hdr"}):
+                verify_sequence(work, binary, env, args.hwdec, items)
+        elif numbered:
+            env["FIXTURE_NUMBERED"] = "1"
+            if args.resize:
+                env["FIXTURE_RESIZE"] = "1"
+            items = {"dv": "dv"} if args.resize else {"sdr": "sdr", "dv": "dv", "hdr": "hdr"}
+            verify_sequence(work, build(work), env, args.hwdec, items, numbered=True, resize=args.resize)
         elif args.failures:
             verify_failures(work, build(work), env, args.hwdec)
         elif args.fallback:

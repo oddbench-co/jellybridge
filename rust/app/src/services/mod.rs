@@ -13,3 +13,5 @@ pub mod portal;
 pub mod proxy;
 pub mod render;
 pub mod session;
+#[cfg(target_os = "linux")]
+mod vulkan;
