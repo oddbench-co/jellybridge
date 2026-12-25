@@ -25,6 +25,8 @@ Missing tools, missing metadata, timeouts and missing results fail the run.
 For local Dolby Vision rendering, use a libmpv build whose FFmpeg includes
 the libplacebo filter and a working Vulkan ICD. Add `--lib-dir DIR` to test
 a specific directory containing libmpv.so.2 and its bundled libraries.
+The embedded probe checks the requested library against /proc/self/maps.
+The independent reference runs the system mpv executable.
 `--hwdec auto-copy` allows copy-back decoding. Check the printed decoder
 to see which device actually ran. Software decoding still uses Vulkan
 for libplacebo.

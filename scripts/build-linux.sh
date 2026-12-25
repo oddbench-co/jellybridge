@@ -5,10 +5,10 @@
 #
 #   scripts/build-linux.sh      -> target/linux/bundle/  (usr/bin, usr/lib/jellybridge/lib, usr/share)
 #
-# libmpv 0.41 is built LGPL (-Dgpl=false) with FFmpeg, dav1d, libass and
-# libplacebo linked into it statically, so the bundle carries exactly one
-# native library. GL/EGL, VA-API, Wayland/X11, audio and fonts stay the
-# host's own: those talk to drivers and must match the installed system.
+# libmpv 0.42 is built LGPL (-Dgpl=false) with FFmpeg, dav1d, libass,
+# libplacebo and core libdrm linked statically. The VA-API loader is
+# bundled alongside it. GL/EGL, Vulkan, VA-API drivers, Wayland/X11,
+# audio and fonts come from the host.
 # See docs/rust-port/native-dependency-policy.md.
 set -euo pipefail
 PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

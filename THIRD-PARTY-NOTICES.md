@@ -22,14 +22,16 @@ without GPL or non-free parts, so these libraries are LGPL.
 
 | Component | Version | Licence | Source |
 | --- | --- | --- | --- |
-| mpv (libmpv) | 0.41.0 | LGPL-2.1-or-later | https://github.com/mpv-player/mpv |
+| mpv (libmpv) | 0.42.0 | LGPL-2.1-or-later | https://github.com/mpv-player/mpv |
 | FFmpeg | 8.1.3 | LGPL-2.1-or-later | https://ffmpeg.org |
 | dav1d | 1.5.4 | BSD-2-Clause | https://code.videolan.org/videolan/dav1d |
 | libass | 0.17.5 | ISC | https://github.com/libass/libass |
-| libplacebo | 7.360.1 | LGPL-2.1-or-later | https://code.videolan.org/videolan/libplacebo |
+| libplacebo | 7.387.0 | LGPL-2.1-or-later | https://code.videolan.org/videolan/libplacebo |
 | glslang | Ubuntu 22.04 glslang-dev | See bundled glslang-dev-copyright | https://github.com/KhronosGroup/glslang |
 | SPIRV-Tools | Ubuntu 22.04 spirv-tools | See bundled spirv-tools-copyright | https://github.com/KhronosGroup/SPIRV-Tools |
-| Vulkan-Headers | libplacebo submodule | Apache-2.0 or MIT | https://github.com/KhronosGroup/Vulkan-Headers |
+| fast_float | libplacebo submodule 97b54ca | MIT | https://github.com/fastfloat/fast_float |
+| libdrm core | 2.4.114 | MIT | https://dri.freedesktop.org/libdrm/ |
+| Vulkan-Headers | libplacebo submodule 74d8a6c | Apache-2.0 or MIT | https://github.com/KhronosGroup/Vulkan-Headers |
 | libdisplay-info | 0.2.0 | MIT | https://gitlab.freedesktop.org/emersion/libdisplay-info |
 | libva, libva-drm | 2.24.1 | MIT | https://github.com/intel/libva |
 | nv-codec-headers | n13.0.19.0 | MIT | https://github.com/FFmpeg/nv-codec-headers |

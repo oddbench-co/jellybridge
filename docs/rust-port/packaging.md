@@ -59,7 +59,8 @@ bundle/
 ```
 
 `build-manifest.json` must attest `"releaseEligible": true` and
-`"mpvVersion": "0.41.0"`. It must also record every source revision/hash,
+`"mpvVersion": "0.42.0"` for portable Linux (0.41.0 for macOS). It must
+also record every source revision/hash,
 patch, configure/Meson command, compiler/linker version, license conclusion,
 and generated build-log location. `corresponding-source.txt` identifies the
 corresponding-source archive or compliant written offer.

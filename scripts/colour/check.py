@@ -247,7 +247,7 @@ def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
             if probe.returncode:
                 raise SystemExit(probe.stdout)
             for line in probe.stdout.splitlines():
-                if "Offscreen GL:" in line or "libmpv loaded ms=" in line or "checking decoded" in line:
+                if any(label in line for label in ("Offscreen GL:", "libmpv loaded ms=", "checking decoded", "Mapped libmpv:")):
                     print(line)
         finally:
             if monitor:
@@ -529,6 +529,7 @@ def main():
             if not (lib_dir / "libmpv.so.2").is_file():
                 raise SystemExit("Missing libmpv.so.2")
             env["LD_LIBRARY_PATH"] = str(lib_dir)
+            env["FIXTURE_LIBMPV"] = str((lib_dir / "libmpv.so.2").resolve(strict=True))
         if args.reference_only:
             reference(work, env)
         elif args.switch:

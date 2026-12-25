@@ -3,17 +3,20 @@
 # /src = the repository, /native = cache of sources and the built prefix.
 set -euo pipefail
 
-MPV=0.41.0
+MPV=0.42.0
 FFMPEG=8.1.3
 DAV1D=1.5.4
 LIBASS=0.17.5
-LIBPLACEBO=7.360.1
+LIBPLACEBO=7.387.0
+LIBPLACEBO_COMMIT=275f7dea27924cdd34ab2e6c20e448b6bc4fab65
 NVHEADERS=n13.0.19.0
 DISPLAYINFO=0.2.0
 LIBVA=2.24.1
-STAMP="mpv$MPV-ff$FFMPEG-dav1d$DAV1D-ass$LIBASS-pl$LIBPLACEBO-nv$NVHEADERS-di$DISPLAYINFO-va$LIBVA-r2"
+LIBDRM=2.4.114
+STAMP="mpv$MPV-ff$FFMPEG-dav1d$DAV1D-ass$LIBASS-pl$LIBPLACEBO-nv$NVHEADERS-di$DISPLAYINFO-va$LIBVA-drm$LIBDRM-r4"
 PREFIX="/native/$STAMP/prefix"
 SOURCES="/native/sources"
+CHECKSUMS=/src/scripts/linux/native-sources.sha256
 JOBS="$(nproc)"
 export DEBIAN_FRONTEND=noninteractive
 
@@ -24,7 +27,7 @@ apt-get install -y -qq --no-install-recommends \
     libfreetype-dev libfribidi-dev libharfbuzz-dev libfontconfig-dev \
     libvulkan-dev glslang-dev spirv-tools libva-dev libdrm-dev libegl-dev libgl-dev liblcms2-dev zlib1g-dev \
     libpulse-dev libasound2-dev >/dev/null
-# Ubuntu 22.04's meson is too old for mpv 0.41.
+# Ubuntu 22.04's meson is too old for mpv and libplacebo.
 pip3 install -q --disable-pip-version-check 'meson==1.6.1' 'ninja==1.11.1.4' 2>/dev/null
 
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/lib/x86_64-linux-gnu/pkgconfig:$PREFIX/share/pkgconfig"
@@ -32,9 +35,12 @@ export CFLAGS="-O2 -fPIC" CXXFLAGS="-O2 -fPIC"
 
 fetch() { # url dest-name
     mkdir -p "$SOURCES"
-    [[ -s "$SOURCES/$2" ]] && return
-    curl -fsSL --retry 3 -o "$SOURCES/$2.part" "$1" || { echo "download failed: $1" >&2; exit 1; }
-    mv -f "$SOURCES/$2.part" "$SOURCES/$2"
+    if [[ ! -s "$SOURCES/$2" ]]; then
+        curl -fsSL --retry 3 -o "$SOURCES/$2.part" "$1"
+        mv -f "$SOURCES/$2.part" "$SOURCES/$2"
+    fi
+    # Reject missing pins and mismatched downloads, including cache hits.
+    (cd "$SOURCES"; awk -v file="$2" '$2 == file' "$CHECKSUMS" | sha256sum --strict -c -)
 }
 
 # Static libraries carry their own dependencies in Libs.private; mpv links
@@ -72,7 +78,13 @@ step() { # name, then the command
     [[ -e "/native/$STAMP/done/$name" ]] && return
     echo "  $name"
     mkdir -p "/native/$STAMP/done" "/native/$STAMP/logs"
-    if ! (cd /native/work && "$@") > "/native/$STAMP/logs/$name.log" 2>&1; then
+    # An if/! condition on the subshell also disables errexit *inside*
+    # each step. A failed verification must stop before unpacking/building.
+    set +e
+    (set -e; cd /native/work; "$@") > "/native/$STAMP/logs/$name.log" 2>&1
+    local status=$?
+    set -e
+    if ((status != 0)); then
         echo "step $name failed:" >&2; tail -40 "/native/$STAMP/logs/$name.log" >&2; exit 1
     fi
     touch "/native/$STAMP/done/$name"
@@ -106,8 +118,11 @@ ffmpeg() {
         --enable-libplacebo --enable-vulkan --enable-libdav1d --enable-zlib --enable-iconv --enable-vaapi --enable-libdrm \
         --enable-ffnvcodec --enable-nvdec --enable-cuvid \
         --extra-cflags="-I$PREFIX/include" --extra-ldflags="-L$PREFIX/lib"
+    grep -qx "#define CONFIG_GPL 0" config.h
+    grep -qx "#define CONFIG_NONFREE 0" config.h
     grep -qx "#define CONFIG_LIBPLACEBO_FILTER 1" config_components.h || return 1
     grep -qx "#define CONFIG_SIDEDATA_FILTER 1" config_components.h || return 1
+    grep -qx "#define CONFIG_SETPTS_FILTER 1" config_components.h || return 1
     make -j"$JOBS" && make install
 }
 
@@ -143,23 +158,47 @@ displayinfo() {
     ninja -C "libdisplay-info-$DISPLAYINFO/build" install
 }
 
+verify_libplacebo() {
+    local repo="$SOURCES/libplacebo-$LIBPLACEBO"
+    [[ "$(git -C "$repo" rev-parse HEAD)" == "$LIBPLACEBO_COMMIT" ]]
+    [[ -z "$(git -C "$repo" status --porcelain --ignore-submodules=none)" ]]
+    git -C "$repo" submodule status --recursive | awk '/^[^ ]/ { exit 1 }'
+}
+
 libplacebo() {
     [[ -d "$SOURCES/libplacebo-$LIBPLACEBO" ]] || git clone -q -c advice.detachedHead=false --depth 1 \
         --branch "v$LIBPLACEBO" --recurse-submodules --shallow-submodules \
         https://code.videolan.org/videolan/libplacebo.git "$SOURCES/libplacebo-$LIBPLACEBO"
+    verify_libplacebo
     rm -rf libplacebo-build
     meson setup libplacebo-build "$SOURCES/libplacebo-$LIBPLACEBO" --prefix="$PREFIX" --libdir=lib --buildtype=release \
         --default-library=static -Dvulkan=enabled -Dvk-proc-addr=enabled -Dopengl=enabled -Dshaderc=disabled -Dglslang=enabled -Dprefer_static=true \
         -Dlcms=enabled -Ddemos=false -Dtests=false
     ninja -C libplacebo-build install
+    grep -qx '#define PL_HAVE_DOVI 1' "$PREFIX/include/libplacebo/config.h"
     # FFmpeg's Vulkan filter needs recent headers. Use libplacebo's pinned
     # Vulkan-Headers submodule with the host loader and driver.
-    cp -r "$SOURCES/libplacebo-$LIBPLACEBO/3rdparty/Vulkan-Headers/include/." "$PREFIX/include/"
+    cp -R "$SOURCES/libplacebo-$LIBPLACEBO/3rdparty/Vulkan-Headers/include/." "$PREFIX/include/"
     # FFmpeg and mpv are C linkers, glslang is C++ and the static SPIR-V
     # optimizer also references the core SPIR-V library.
     promote_private
     # FFmpeg's configure moves bare .a paths ahead of -lplacebo, breaking link order.
     sed -Ei 's@/usr/lib/x86_64-linux-gnu/lib([^ ]+)\.a@-l\1@g; /^Libs:/s/$/ -lstdc++ -lpthread -lm/; s/-lSPIRV-Tools -lSPIRV-Tools-opt/-lSPIRV-Tools-opt -lSPIRV-Tools/' "$PREFIX/lib/pkgconfig/libplacebo.pc"
+}
+
+# mpv 0.42 needs drmModeCreateDumbBuffer, missing from Jammy's libdrm.
+# Link just the portable ioctl helpers into libmpv. No GPU drivers or
+# replacement libdrm.so are installed. libva-drm still uses the host ABI.
+libdrm() {
+    fetch "https://dri.freedesktop.org/libdrm/libdrm-$LIBDRM.tar.xz" "libdrm-$LIBDRM.tar.xz"
+    rm -rf "libdrm-$LIBDRM" && tar xf "$SOURCES/libdrm-$LIBDRM.tar.xz"
+    cd "libdrm-$LIBDRM"
+    meson setup build --prefix="$PREFIX" --libdir=lib --buildtype=release \
+        --default-library=static --auto-features=disabled -Dtests=false
+    ninja -C build install
+    for file in xf86drm*.c; do
+        sed -n '/Copyright/,/\*\//p' "$file"
+    done > "$PREFIX/libdrm-copyright"
 }
 
 mpv() {
@@ -176,6 +215,7 @@ mpv() {
         -Dcuda-hwaccel=enabled -Dcuda-interop=enabled -Dpulse=enabled -Dalsa=enabled \
         -Dlcms2=enabled -Diconv=enabled -Dzlib=enabled \
         -Dc_link_args="-Wl,--exclude-libs,ALL -Wl,-Bsymbolic"
+    grep -qx '#define HAVE_GPL 0' mpv-build/config.h
     ninja -C mpv-build install
 }
 
@@ -188,6 +228,7 @@ build_native() {
     step ffmpeg ffmpeg
     step libass libass
     step displayinfo displayinfo
+    step libdrm libdrm
     step mpv mpv
 }
 
@@ -199,7 +240,7 @@ export PATH="/root/.cargo/bin:$PATH" RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/
 command -v rustup >/dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain none >/dev/null
 cd /src
 CARGO_TARGET_DIR=/src/target/linux/cargo cargo build --release --locked -p jellybridge-app 2>&1 \
-    | grep -E '^(error|warning)|-->|Finished' || true
+    | sed -nE '/^(error|warning)|-->|Finished/p'
 BIN=/src/target/linux/cargo/release/jellybridge
 [[ -x "$BIN" ]]
 
@@ -212,7 +253,9 @@ for lib in libva.so.2 libva-drm.so.2; do
 done
 for lib in "$BUNDLE"/usr/lib/jellybridge/lib/*.so.*; do
     strip --strip-unneeded "$lib"
-    # Each bundled library finds its bundled siblings first.
+    # Each bundled library finds its siblings at runtime. The loader
+    # expands $ORIGIN, so it must reach patchelf literally.
+    # shellcheck disable=SC2016
     patchelf --set-rpath '$ORIGIN' "$lib"
     chmod 755 "$lib"
 done
@@ -235,7 +278,18 @@ for pkg in glslang-dev spirv-tools; do
     dpkg-query -W -f='${Package} ${Version}\n' "$pkg" >> "$DOC/native-libraries.txt"
     install -m644 "/usr/share/doc/$pkg/copyright" "$DOC/$pkg-copyright"
 done
-VKH="$SOURCES/libplacebo-$LIBPLACEBO/3rdparty/Vulkan-Headers"
+PL="$SOURCES/libplacebo-$LIBPLACEBO"
+printf 'libdrm %s (core)\nlibva %s\nlibdisplay-info %s\n' "$LIBDRM" "$LIBVA" "$DISPLAYINFO" >> "$DOC/native-libraries.txt"
+(cd "$SOURCES"; sha256sum --strict -c "$CHECKSUMS")
+install -m644 "$CHECKSUMS" "$DOC/"
+verify_libplacebo
+{
+    echo "libplacebo $LIBPLACEBO_COMMIT"
+    git -C "$PL" submodule status --recursive
+} > "$DOC/libplacebo-sources.txt"
+install -m644 "$PREFIX/libdrm-copyright" "$DOC/"
+install -m644 "$PL/3rdparty/fast_float/LICENSE-MIT" "$DOC/fast_float-LICENSE-MIT"
+VKH="$PL/3rdparty/Vulkan-Headers"
 install -m644 "$VKH/LICENSE.md" "$DOC/Vulkan-Headers-LICENSE.md"
 install -m644 "$VKH/LICENSES/"*.txt "$DOC/"
 
@@ -245,6 +299,7 @@ REPORT=/src/target/linux/bundle-report
 rm -rf "$REPORT" && mkdir -p "$REPORT"
 for f in "$BUNDLE/usr/bin/jellybridge" "$BUNDLE"/usr/lib/jellybridge/lib/*.so.*; do
     name="$(basename "$f")"
+    ldd -r "$f" > "$REPORT/$name.ldd.txt" 2>&1
     readelf -d "$f" > "$REPORT/$name.dynamic.txt"
     readelf --version-info "$f" > "$REPORT/$name.versions.txt"
     readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' > "$REPORT/$name.needed.txt"
@@ -253,3 +308,5 @@ objdump -T "$BUNDLE/usr/bin/jellybridge" "$BUNDLE"/usr/lib/jellybridge/lib/*.so.
     | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 > "$REPORT/glibc-floor.txt"
 echo "glibc floor: $(cat "$REPORT/glibc-floor.txt")"
 echo "libmpv needs: $(tr '\n' ' ' < "$REPORT/libmpv.so.2.needed.txt")"
+dpkg --compare-versions "$(sed 's/^GLIBC_//' "$REPORT/glibc-floor.txt")" le 2.35
+python3 /src/scripts/linux/check-bundle.py "$BUNDLE" | tee "$REPORT/runtime.txt"

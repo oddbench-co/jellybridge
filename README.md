@@ -224,8 +224,11 @@ scripts/package-macos.sh    # on a Mac: .app and .dmg for its CPU -> target/maco
 Releases are built by GitHub Actions when a version tag is pushed; see
 [docs/RELEASING.md](docs/RELEASING.md).
 
-The first `build-linux.sh` compiles mpv, FFmpeg, dav1d, libass, libplacebo
-and libva from source (about 15 minutes, cached afterwards). The VM test
+The first Linux build compiles mpv 0.42.0, libplacebo 7.387.0, FFmpeg,
+dav1d, libass, libva and core libdrm from source and caches the result.
+Run `python3 scripts/linux/check-bundle.py` to verify the staged libraries
+and `python3 scripts/colour/check.py --lib-dir target/linux/bundle/usr/lib/jellybridge/lib`
+to exercise the packaged renderer offscreen. The VM test
 harness that checks the packages on each distribution is described in
 [docs/rust-port/platform-matrix.md](docs/rust-port/platform-matrix.md).
 

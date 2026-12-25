@@ -22,7 +22,7 @@ chapter navigation, and auto-play-next.
 - Rust 1.98.0, edition 2024.
 - egui/eframe 0.36 on its glow (OpenGL) renderer, which mpv shares through a
   paint callback. (Slint 1.17.1 until October 2026.)
-- mpv 0.41.0 and libmpv2 6.0.0.
+- Portable Linux uses mpv 0.42.0 and libplacebo 7.387.0 with client API 2.6.
 - macOS arm64 (macOS 13+) and Linux x86_64 (glibc 2.35+).
 - Jellyfin 10.9 minimum, 10.11.11 stable fixture, and a Jellyfin 12 canary.
 - Raw static-source playback through mpv. Jellyfin's DirectPlay recommendation

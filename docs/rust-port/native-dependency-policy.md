@@ -3,9 +3,16 @@
 The installed Homebrew mpv 0.41.0 bottle is allowed only for development. Its
 dependency graph is not the release graph and is not evidence of LGPL compliance.
 
-Release libmpv must be built dynamically from mpv 0.41.0 with `-Dgpl=false`.
+The portable Linux bundle builds shared libmpv from mpv 0.42.0 with
+`-Dgpl=false` and libplacebo 7.387.0. The macOS release pin stays at
+mpv 0.41.0 under the same LGPL policy.
 FFmpeg must disable GPL and nonfree code. The build must preserve libass and
 libplacebo while omitting host graphics drivers from the package.
+
+mpv 0.42 needs libdrm 2.4.114. The portable build links only the static
+core helpers into libmpv with hidden symbols. The package supplies no
+libdrm.so or vendor drivers. libva-drm uses the distribution's libdrm.so.2.
+The Arch and COPR source packages keep their distribution mpv.
 
 ## Required release evidence
 

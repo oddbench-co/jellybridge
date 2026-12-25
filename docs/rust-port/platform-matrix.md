@@ -36,8 +36,9 @@ decoded in software, which is what a machine without VA-API/NVDEC gets).
 ## What each platform gets, and why
 
 - **Linux, everything except Arch**: one portable bundle built on Ubuntu 22.04
-  (glibc 2.35 floor) by `scripts/build-linux.sh`. It carries libmpv 0.41 built
-  LGPL with FFmpeg, dav1d, libass and libplacebo linked in, plus libva and
+  (glibc 2.35 floor) by `scripts/build-linux.sh`. It carries libmpv 0.42.0 built
+  LGPL with FFmpeg, dav1d, libass, libplacebo 7.387.0 and the core libdrm
+  2.4.114 helpers linked in, plus libva and
   libva-drm. Distribution libmpv is not used: Ubuntu 22.04 only has the old
   soname, and Fedora/openSUSE ship FFmpeg without H.264/HEVC. libva is bundled
   because Ubuntu 22.04 keeps it in universe (absent from its live session);

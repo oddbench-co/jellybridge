@@ -242,6 +242,16 @@ fn playback_colours() {
         results
             .push(serde_json::json!({"id": id, "loads": loads, "frames": frames, "error": error, "stamps": stamps, "ended": finished}));
     }
+    if let Ok(path) = std::env::var("FIXTURE_LIBMPV") {
+        // The loader may fall back to a system library with the same API.
+        // Confirm that the requested file really backed this player.
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(
+            maps.lines().any(|line| line.ends_with(&path)),
+            "did not load {path}"
+        );
+        println!("Mapped libmpv: {path}");
+    }
     context.player_sender.send(PlayerCommand::Stop).unwrap();
     playback::stop_remote_playback(&context);
     host.teardown(Some(&gl));
