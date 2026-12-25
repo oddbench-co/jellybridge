@@ -237,6 +237,7 @@ def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
             (work / "results.json").unlink(missing_ok=True)
             if "FIXTURE_RESIZE" in env:
                 env["JELLYBRIDGE_MPV_OPTIONS"] += ",input-ipc-server=stats.sock"
+                (work / "stats.sock").unlink(missing_ok=True)
                 done = threading.Event()
                 stats = {k: [] for k in ("current-ao", "avsync", "frame-drop-count", "decoder-frame-drop-count")}
                 monitor = threading.Thread(target=resize_stats, args=(work / "stats.sock", done, stats), daemon=True)
@@ -322,7 +323,7 @@ def verify_playback(results, hits):
     print("PASS: JellyBridge rendered the SDR, HDR10 and Profile 5 sequence on the SDR surface.")
 
 
-def verify_sequence(work, binary, env, hwdec, items, *, numbered=False, resize=False):
+def verify_sequence(work, binary, env, hwdec, items, *, numbered=False, viewport_count=0):
     results, hits = play(work, binary, env, items, hwdec)
     if [row["id"] for row in results] != list(items):
         raise SystemExit("Missing or reordered results")
@@ -347,7 +348,7 @@ def verify_sequence(work, binary, env, hwdec, items, *, numbered=False, resize=F
             gap = max((b - a for a, b in zip(times, times[1:])), default=0)
             steps = sorted({step for _, _, step in stamps})
             print(f"{item}: {len(unique)} distinct pictures, max gap {gap} ms, viewport steps {steps}")
-            if resize and (steps != list(range(7)) or gap > 150):
+            if viewport_count and (steps != list(range(viewport_count)) or gap > 150):
                 errors.append(f"{item}: missed a resize or stalled")
     if errors:
         raise SystemExit("FAILED\n" + "\n".join(errors))
@@ -507,7 +508,7 @@ def main():
     modes.add_argument("--fallback", action="store_true", help="disable Vulkan and exercise Jellyfin SDR fallback")
     modes.add_argument("--failures", action="store_true", help="inject local and server fallback failures")
     modes.add_argument("--switch", action="store_true", help="play same-size HDR10 and SDR in both orders to EOF")
-    modes.add_argument("--presentation", action="store_true", help="check 96 numbered frames with audio through EOF")
+    modes.add_argument("--presentation", action="store_true", help="check 96 numbered frames with full, absent and short audio through EOF")
     modes.add_argument("--resize", action="store_true", help="oscillate a full-size viewport during numbered 4K playback")
     parser.add_argument("--lib-dir", type=Path, help="directory with the libmpv.so.2 to test")
     parser.add_argument("--hwdec", choices=("no", "auto-copy"), default="no")
@@ -540,10 +541,22 @@ def main():
                 verify_sequence(work, binary, env, args.hwdec, items)
         elif numbered:
             env["FIXTURE_NUMBERED"] = "1"
+            binary = build(work)
             if args.resize:
-                env["FIXTURE_RESIZE"] = "1"
-            items = {"dv": "dv"} if args.resize else {"sdr": "sdr", "dv": "dv", "hdr": "hdr"}
-            verify_sequence(work, build(work), env, args.hwdec, items, numbered=True, resize=args.resize)
+                for plan, count in (("rapid", 7), ("settled", 3)):
+                    env["FIXTURE_RESIZE"] = plan
+                    verify_sequence(work, binary, env, args.hwdec, {"dv": "dv"},
+                                    numbered=True, viewport_count=count)
+            else:
+                items = {"sdr": "sdr", "dv": "dv", "hdr": "hdr"}
+                verify_sequence(work, binary, env, args.hwdec, items, numbered=True)
+                for kind in items:
+                    signals.replace_audio(work, kind)
+                print("Video only")
+                verify_sequence(work, binary, env, args.hwdec, items, numbered=True)
+                signals.replace_audio(work, "dv", short=True)
+                print("AAC ending before the final video picture")
+                verify_sequence(work, binary, env, args.hwdec, {"dv": "dv"}, numbered=True)
         elif args.failures:
             verify_failures(work, build(work), env, args.hwdec)
         elif args.fallback:

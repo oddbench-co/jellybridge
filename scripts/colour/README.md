@@ -74,10 +74,13 @@ libmpv builds without the Dolby Vision filter.
 and bottom of each 256×128 SDR, Profile 5 and HDR10 frame. The probe reads
 the numbers from the final blit. It requires IDs 0 through 95 in order
 at 24 fps by the end event. Repainting an already seen picture does not
-advance the count. The centre bars still use the standard colour tests.
+advance the count. The probe stops drawing immediately on Ended. It repeats
+the sequence without audio, then tests Profile 5 with AAC ending before
+the final picture. The centre bars still use the standard colour tests.
 
 `--resize` uses the same checks with 3840×2160 Profile 5 and alternates
-between 1920×1080 and 1921×1080 six times at 250 ms intervals. It requires
+between 1920×1080 and 1921×1080 six times at 250 ms intervals. A second
+run holds 2048×1152, grows to 2050×1154 for 1.6 s, then returns. Both require
 all steps, a maximum 150 ms between different pictures, null audio output,
 zero VO and decoder drops, and A/V differences below 150 ms overall and
 80 ms over the final 20 samples. This is a throughput test. Run it on an

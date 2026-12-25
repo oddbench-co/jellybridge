@@ -156,6 +156,7 @@ pub struct RenderHost {
     swap_pending: bool,
     /// mpv announced a frame that has not been drawn yet.
     frame_pending: bool,
+    drain_seen: u64,
     visible_entry: i64,
     output: Output,
     debug_checked: bool,
@@ -198,6 +199,7 @@ impl RenderHost {
             target: None,
             swap_pending: false,
             frame_pending: false,
+            drain_seen: 0,
             visible_entry: 0,
             output: Output::Sdr,
             debug_checked: false,
@@ -251,7 +253,7 @@ impl RenderHost {
     /// not opened.
     ///
     /// `Ok(false)` while the player worker is still loading libmpv: the
-    /// worker's `RendererAvailable` event brings the frame that retries.
+    /// worker's `RenderRequested` event brings the frame that retries.
     fn ensure_mpv(&mut self) -> Result<bool, RenderError> {
         if self.mpv.is_some() {
             return Ok(true);
@@ -356,6 +358,7 @@ impl RenderHost {
         self.swap_pending = false;
         self.frame_pending = false;
         self.visible_entry = 0;
+        self.drain_seen = 0;
         // The next `loadfile` must wait for the next context again.
         self.ready.send_replace(false);
         tracing::info!(
@@ -379,7 +382,7 @@ impl RenderHost {
             .target
             .as_ref()
             .is_none_or(|target| target.size != (width, height));
-        if resized && software_gl() {
+        if resized {
             self.slot.set_viewport(width, height);
             if self.slot.visible_entry() != 0 {
                 let _ = self.player.send(PlayerCommand::ViewportChanged);
@@ -389,6 +392,9 @@ impl RenderHost {
             return Ok(());
         }
         let mpv = self.mpv.as_ref().expect("ensured above");
+        // Snapshot before polling. A request arriving during the draw
+        // belongs to the next update, never to an earlier swap.
+        let drain = self.slot.drain_request();
         // The previous frame mpv drew has been presented by now: the window
         // swaps between our paint callbacks.
         if std::mem::take(&mut self.swap_pending) {
@@ -500,6 +506,16 @@ impl RenderHost {
         if first {
             let _ = self.player.send(PlayerCommand::FirstFrame(entry));
         }
+        if drain != 0 && !self.frame_pending {
+            // Only acknowledge on a subsequent paint, after report_swap
+            // and another poll confirm there is no timed picture left.
+            if self.drain_seen == drain && !redraw {
+                let _ = self.player.send(PlayerCommand::Drained(drain));
+            } else {
+                mpv.redraw_at(std::time::Instant::now());
+            }
+        }
+        self.drain_seen = drain;
         Ok(())
     }
 

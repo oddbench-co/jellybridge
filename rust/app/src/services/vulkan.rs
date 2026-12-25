@@ -1,4 +1,4 @@
-//! A sizing hint for libplacebo on software GL. The GL vendor and the
+//! A sizing hint for libplacebo. The GL vendor and the
 //! hardware decoder need not identify the Vulkan device. With host frames
 //! and no explicitly supplied device FFmpeg uses Vulkan device zero.
 //! This is never used to infer colour support or to select a driver.
@@ -13,8 +13,8 @@ pub fn prefer_native_size() -> bool {
     static DISCRETE: OnceLock<bool> = OnceLock::new();
     *DISCRETE.get_or_init(|| {
         let discrete = discrete_device();
-        tracing::debug!(?discrete, "default Vulkan device for software GL sizing");
-        discrete.unwrap_or(false)
+        tracing::debug!(?discrete, "default Vulkan device for conversion sizing");
+        discrete.unwrap_or_else(|| !super::render::software_gl())
     })
 }
 

@@ -12,13 +12,13 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::color::{Failure, Frame, Output, Picture, Route, Source};
+use super::color::{ConversionSize, Failure, Frame, Output, Picture, Route, Source};
 use super::libmpv::{
     self, END_FILE_REASON_EOF, END_FILE_REASON_ERROR, Event, Mpv, Value, mpv_handle,
 };
@@ -35,6 +35,8 @@ pub enum PlayerCommand {
     ViewportChanged,
     /// The window blitted this verified entry while its clock was paused.
     FirstFrame(i64),
+    /// The renderer swapped the final picture for this EOF request.
+    Drained(u64),
     Load {
         uri: String,
         source: Source,
@@ -177,10 +179,8 @@ pub enum PlayerEvent {
     },
     /// The media played to its end (not stopped or replaced).
     Ended,
-    /// mpv was built and its render client is waiting in the
-    /// [`RenderClientSlot`]: the window should draw so the render context
-    /// gets created.
-    RendererAvailable,
+    /// Wake the window to create the renderer or drain its final frame.
+    RenderRequested,
     /// mpv stopped with nothing queued; its video output is gone, so the
     /// render context can be released without waiting on it.
     Idle,
@@ -226,6 +226,8 @@ struct SlotInner {
     idle: AtomicBool,
     // Zero until the decoder and filter output for an entry are verified.
     visible_entry: AtomicI64,
+    // Nonzero only between a particular EOF and its final swap.
+    drain: AtomicU64,
     output: Mutex<Output>,
     viewport: Mutex<(i32, i32)>,
 }
@@ -287,6 +289,10 @@ impl RenderClientSlot {
 
     pub fn visible_entry(&self) -> i64 {
         self.0.visible_entry.load(Ordering::Acquire)
+    }
+
+    pub fn drain_request(&self) -> u64 {
+        self.0.drain.load(Ordering::Acquire)
     }
 
     pub fn set_output(&self, output: Output) {
@@ -520,7 +526,7 @@ fn worker_main(
             Ok((mpv, render_client)) => {
                 wake.set(mpv_handle_of(&mpv));
                 slot.publish(ClientState::Ready(SendHandle(render_client)));
-                event_sink(PlayerEvent::RendererAvailable);
+                event_sink(PlayerEvent::RenderRequested);
                 match worker_loop(mpv, command, &receiver, wake, slot, &event_sink) {
                     WorkerExit::Shutdown => return,
                     // Back to no mpv at all: the decoder's pools, its CUDA
@@ -560,12 +566,65 @@ fn mpv_handle_of(mpv: &Mpv) -> NonNull<mpv_handle> {
     NonNull::new(mpv.handle()).expect("a created mpv handle is never null")
 }
 
+/// keep-open can pause with a timed frame still waiting in libmpv. The
+/// ticket distinguishes repeated EOFs even after seeking in the same item.
+#[derive(Default)]
+struct PlaybackEnd {
+    eof: bool,
+    sent: bool,
+    serial: u64,
+    deadline: Option<Instant>,
+}
+
+impl PlaybackEnd {
+    fn reset(&mut self, slot: &RenderClientSlot) {
+        self.eof = false;
+        self.sent = false;
+        self.deadline = None;
+        slot.0.drain.store(0, Ordering::Release);
+    }
+
+    fn presented(&self, slot: &RenderClientSlot, ticket: u64) -> bool {
+        if self.deadline.is_some() && self.serial == ticket && slot.drain_request() == ticket {
+            slot.0.drain.store(0, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    fn poll(&mut self, slot: &RenderClientSlot, now: Instant) -> Option<PlayerEvent> {
+        if !self.eof || self.sent {
+            return None;
+        }
+        if slot.visible_entry() != 0 {
+            if let Some(deadline) = self.deadline {
+                if slot.drain_request() != 0 {
+                    if now < deadline {
+                        return None;
+                    }
+                    // A minimized window may receive no more paint callbacks.
+                    tracing::warn!("no final swap from window before render timeout");
+                }
+            } else {
+                self.serial += 1;
+                self.deadline = Some(now + Duration::from_secs(2));
+                slot.0.drain.store(self.serial, Ordering::Release);
+                return Some(PlayerEvent::RenderRequested);
+            }
+        }
+        slot.0.drain.store(0, Ordering::Release);
+        self.deadline = None;
+        self.sent = true;
+        Some(PlayerEvent::Ended)
+    }
+}
+
 struct ActiveVideo {
     source: Source,
     route: Route,
     software: bool,
     output: Output,
-    compact: bool,
+    conversion: Option<ConversionSize>,
     picture: Option<Picture>,
     resize_at: Option<Instant>,
 }
@@ -576,7 +635,10 @@ impl ActiveVideo {
         // while the window manager is dragging, including during pause.
         self.resize_at = self
             .picture
-            .filter(|picture| picture.fits(viewport, aspect == AspectMode::Auto) != self.compact)
+            .filter(|picture| {
+                picture.conversion(viewport, aspect == AspectMode::Auto, self.conversion)
+                    != self.conversion
+            })
             .map(|_| Instant::now() + Duration::from_millis(350));
     }
 
@@ -588,11 +650,11 @@ impl ActiveVideo {
         let Some(picture) = self.picture else {
             return;
         };
-        let compact = picture.fits(viewport, aspect == AspectMode::Auto);
-        if self.compact != compact {
-            let filter = Route::filter(self.output, compact);
+        let conversion = picture.conversion(viewport, aspect == AspectMode::Auto, self.conversion);
+        if self.conversion != conversion {
+            let filter = Route::filter(self.output, conversion);
             match mpv.command(&["vf", "set", &filter]) {
-                Ok(()) => self.compact = compact,
+                Ok(()) => self.conversion = conversion,
                 Err(error) => tracing::warn!(%error, "could not resize the Dolby Vision filter"),
             }
         }
@@ -604,7 +666,7 @@ struct PendingLoad {
     source: Source,
     health: StreamHealth,
     picture: Option<Picture>,
-    compact: bool,
+    conversion: Option<ConversionSize>,
     route: Route,
     software: bool,
     output: Output,
@@ -619,7 +681,7 @@ struct PendingLoad {
 
 impl PendingLoad {
     fn open(&mut self, mpv: &Mpv) -> Result<(), libmpv::Error> {
-        let options = self.route.options(self.output, self.compact);
+        let options = self.route.options(self.output, self.conversion);
         tracing::info!(source=?self.source, route=?self.route, output=?self.output, "opening video");
         mpv.loadfile(&self.uri, &options)?;
         self.entry = mpv.get_i64("playlist/0/id")?;
@@ -672,8 +734,7 @@ fn worker_loop(
     let mut waiting_for_draw = None;
     let mut active_color: Option<ActiveVideo> = None;
     let mut paused = false;
-    let mut eof = false;
-    let mut ended = false;
+    let mut end = PlaybackEnd::default();
     let mut poll_now = false;
     let mut stats = false;
     let mut next_progress_poll = Instant::now();
@@ -685,6 +746,12 @@ fn worker_loop(
                     if !loaded && load_state.pending_load.is_none() {
                         exit = WorkerExit::Unloaded;
                         break 'worker;
+                    }
+                }
+                Ok(PlayerCommand::Drained(ticket)) => {
+                    // Drain any queued seeks/stops before emitting Ended.
+                    if end.presented(slot, ticket) {
+                        poll_now = true;
                     }
                 }
                 Ok(PlayerCommand::FirstFrame(entry)) => {
@@ -715,11 +782,16 @@ fn worker_loop(
                         loaded = false;
                         active_color = None;
                         waiting_for_draw = None;
-                        eof = false;
-                        ended = false;
+                        end.reset(slot);
                         poll_now = false;
                         // A new item starts with Playback Info closed.
                         stats = false;
+                    }
+                    if matches!(
+                        command,
+                        PlayerCommand::SeekAbsolute(_) | PlayerCommand::SeekRelative(_)
+                    ) {
+                        end.reset(slot);
                     }
                     if let PlayerCommand::SetAspect(aspect) = &command
                         && let Some(video) = &mut active_color
@@ -755,7 +827,17 @@ fn worker_loop(
         } else {
             -1.0
         };
-        if loaded && let Some(at) = active_color.as_ref().and_then(|video| video.resize_at) {
+        for at in [
+            end.deadline,
+            active_color
+                .as_ref()
+                .filter(|_| !end.eof)
+                .and_then(|video| video.resize_at),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|_| loaded)
+        {
             let remaining = at.saturating_duration_since(Instant::now()).as_secs_f64();
             if timeout < 0. || timeout > remaining {
                 timeout = remaining;
@@ -807,10 +889,11 @@ fn worker_loop(
                             }
                             if next.reshape() && !load.route.reshape() {
                                 load.picture = Picture::scalable(&mpv, load.output);
-                                load.compact = load.picture.is_some_and(|picture| {
-                                    picture.fits(
+                                load.conversion = load.picture.and_then(|picture| {
+                                    picture.conversion(
                                         slot.viewport(),
                                         load_state.aspect == AspectMode::Auto,
+                                        None,
                                     )
                                 });
                             }
@@ -839,7 +922,7 @@ fn worker_loop(
                         source: load.source,
                         output: load.output,
                         software: load.software,
-                        compact: load.compact,
+                        conversion: load.conversion,
                         picture: if load.route.reshape() {
                             load.picture
                         } else {
@@ -853,8 +936,15 @@ fn worker_loop(
                     // An early unpause queues picture 1 before the verified
                     // redraw of picture 0. Start audio and video only when
                     // the window has copied this entry's first picture.
-                    waiting_for_draw = Some(load.entry);
-                    slot.0.visible_entry.store(load.entry, Ordering::Release);
+                    if frame.has_video {
+                        waiting_for_draw = Some(load.entry);
+                        slot.0.visible_entry.store(load.entry, Ordering::Release);
+                    } else if let Err(error) = mpv.set_property("pause", Value::Flag(false)) {
+                        tracing::warn!(%error, "could not start audio-only playback");
+                        loaded = false;
+                        load.fail(&mpv, Failure::Stream);
+                        continue;
+                    }
                     let _ = load.checked.send(Ok(()));
                     event_sink(PlayerEvent::Loaded {
                         transcoding: load.source == Source::ServerSdr,
@@ -868,6 +958,9 @@ fn worker_loop(
                     value: Some(Value::Flag(value)),
                 }) => {
                     paused = value;
+                    if !paused && end.deadline.is_some() {
+                        end.reset(slot);
+                    }
                     if loaded {
                         poll_now = true;
                         event_sink(PlayerEvent::Paused(value));
@@ -948,7 +1041,9 @@ fn worker_loop(
                         slot.set_idle(true);
                         event_sink(PlayerEvent::Idle);
                     }
-                    if was_loaded && reason == END_FILE_REASON_EOF {
+                    let already_sent = end.sent;
+                    end.reset(slot);
+                    if was_loaded && !already_sent && reason == END_FILE_REASON_EOF {
                         event_sink(PlayerEvent::Ended);
                     } else if was_loaded && reason == END_FILE_REASON_ERROR {
                         event_sink(PlayerEvent::Error("The stream could not be played".into()));
@@ -958,11 +1053,13 @@ fn worker_loop(
                     name: "eof-reached",
                     value: Some(Value::Flag(reached)),
                 }) if loaded => {
-                    eof = reached;
-                    if !reached {
-                        ended = false;
+                    if reached {
+                        end.eof = true;
+                    } else {
+                        end.reset(slot);
                     }
                 }
+                Ok(Event::Seek) if loaded => end.reset(slot),
                 // A seek or decoder reconfiguration must not silently drop
                 // the filter or switch an SDR rendition to an HDR stream.
                 // Teardown events can have no output parameters at all.
@@ -980,6 +1077,7 @@ fn worker_loop(
                             ) != Ok(None)
                         {
                             slot.0.visible_entry.store(0, Ordering::Release);
+                            end.reset(slot);
                             loaded = false;
                             if let Err(error) = mpv.command(&["stop"]) {
                                 tracing::warn!(%error, "stopping an invalid video output failed");
@@ -997,14 +1095,16 @@ fn worker_loop(
                 }
             }
         }
-        // eof-reached means that decoding is done. One scheduled frame
-        // and buffered audio can remain. keep-open pauses after the output
-        // has drained. Don't let autoplay replace that last frame early.
-        if loaded && waiting_for_draw.is_none() && eof && paused && !ended {
-            ended = true;
-            tracing::info!("libmpv reached the end of the media");
-            log_frame_drops(&mpv);
-            event_sink(PlayerEvent::Ended);
+        if loaded
+            && waiting_for_draw.is_none()
+            && paused
+            && let Some(event) = end.poll(slot, Instant::now())
+        {
+            if matches!(event, PlayerEvent::Ended) {
+                tracing::info!("libmpv reached the end of the media");
+                log_frame_drops(&mpv);
+            }
+            event_sink(event);
         }
         if load_state
             .pending_load
@@ -1015,6 +1115,7 @@ fn worker_loop(
             load.fail(&mpv, Failure::Timeout);
         }
         if loaded
+            && !end.eof
             && let Some(video) = &mut active_color
             && video.resize_at.is_some()
         {
@@ -1096,6 +1197,7 @@ fn apply_command(
     match command {
         PlayerCommand::Prepare
         | PlayerCommand::Stats(_)
+        | PlayerCommand::Drained(_)
         | PlayerCommand::FirstFrame(_)
         | PlayerCommand::ViewportChanged => Ok(()),
         PlayerCommand::Configure(options) => {
@@ -1126,7 +1228,7 @@ fn apply_command(
                 uri,
                 source,
                 health,
-                compact: false,
+                conversion: None,
                 picture: None,
                 checked,
                 software,
@@ -1549,6 +1651,69 @@ mod tests {
         assert_eq!(sub_add_flag(Some(-1), &subtitle(Some(2))), "auto");
         // No preference at all: the same, the pick is never left to mpv.
         assert_eq!(sub_add_flag(None, &subtitle(Some(2))), "auto");
+    }
+
+    #[test]
+    fn only_a_swap_for_this_eof_can_finish_video() {
+        let slot = RenderClientSlot::default();
+        let mut end = PlaybackEnd::default();
+        let now = Instant::now();
+        let mut previous = 0;
+        // A seek can reach EOF again in the same entry. A subsequent
+        // replacement can also have an old renderer reply in flight.
+        for entry in [4, 4, 5] {
+            slot.0.visible_entry.store(entry, Ordering::Release);
+            assert!(end.poll(&slot, now).is_none());
+            end.eof = true;
+            assert!(matches!(
+                end.poll(&slot, now),
+                Some(PlayerEvent::RenderRequested)
+            ));
+            let ticket = slot.drain_request();
+            assert_ne!(ticket, previous);
+            assert!(!end.presented(&slot, previous));
+            assert!(end.poll(&slot, now).is_none());
+            if entry == 5 {
+                assert!(end.presented(&slot, ticket));
+                assert!(!end.presented(&slot, ticket));
+                assert!(matches!(end.poll(&slot, now), Some(PlayerEvent::Ended)));
+                assert!(end.poll(&slot, now).is_none());
+            }
+            end.reset(&slot);
+            assert_eq!(slot.drain_request(), 0);
+            assert!(!end.presented(&slot, ticket));
+            previous = ticket;
+        }
+    }
+
+    #[test]
+    fn unavailable_window_has_a_deadline_and_audio_needs_no_draw() {
+        let slot = RenderClientSlot::default();
+        let mut end = PlaybackEnd {
+            eof: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        assert!(matches!(end.poll(&slot, now), Some(PlayerEvent::Ended)));
+        end.reset(&slot);
+        slot.0.visible_entry.store(1, Ordering::Release);
+        end.eof = true;
+        assert!(matches!(
+            end.poll(&slot, now),
+            Some(PlayerEvent::RenderRequested)
+        ));
+        let ticket = slot.drain_request();
+        let deadline = end.deadline.unwrap();
+        assert!(
+            end.poll(&slot, deadline - Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(matches!(
+            end.poll(&slot, deadline),
+            Some(PlayerEvent::Ended)
+        ));
+        assert!(!end.presented(&slot, ticket));
+        assert!(end.poll(&slot, deadline).is_none());
     }
 
     #[test]

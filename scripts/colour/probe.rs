@@ -40,7 +40,7 @@ unsafe extern "C" {
     fn eglTerminate(d: Handle) -> u32;
 }
 
-fn offscreen(resize: bool) -> (Handle, glow::Context) {
+fn offscreen(resize: Option<&str>) -> (Handle, glow::Context) {
     // SAFETY: EGL 1.5, sentinel-terminated lists, no shared context. The caller
     // keeps the context current on this thread until after RenderHost teardown.
     unsafe {
@@ -62,10 +62,10 @@ fn offscreen(resize: bool) -> (Handle, glow::Context) {
         );
         assert_eq!(n, 1);
         let dims = [0x3057, SIZE.width, 0x3056, SIZE.height, 0x3038];
-        let dims = if resize {
-            [0x3057, 1921, 0x3056, 1080, 0x3038]
-        } else {
-            dims
+        let dims = match resize {
+            Some("settled") => [0x3057, 2050, 0x3056, 1154, 0x3038],
+            Some(_) => [0x3057, 1921, 0x3056, 1080, 0x3038],
+            None => dims,
         };
         let surface = eglCreatePbufferSurface(d, config, dims.as_ptr());
         let ctx = eglCreateContext(d, config, null_mut(), null());
@@ -121,10 +121,10 @@ fn playback_colours() {
         .enable_all()
         .build()
         .unwrap();
-    let resize = std::env::var_os("FIXTURE_RESIZE").is_some();
+    let resize = std::env::var("FIXTURE_RESIZE").ok();
     let numbered = std::env::var_os("FIXTURE_NUMBERED").is_some();
     let to_end = numbered || std::env::var_os("FIXTURE_EOF").is_some();
-    let (d, gl) = offscreen(resize);
+    let (d, gl) = offscreen(resize.as_deref());
     render::note_gl_vendor(&gl);
     let (events, rx) = mpsc::channel();
     let (slot, worker) = create_player(move |event| events.send(event).unwrap()).unwrap();
@@ -204,15 +204,31 @@ fn playback_colours() {
                 }
                 crate::ui::player::apply_player_event(&mut state, event, &context.player_tracks);
             }
+            // Production may replace the item immediately on Ended. An
+            // extra draw here could conceal a queued final picture.
+            if ended || error.is_some() {
+                finished = ended;
+                break;
+            }
             let before = render::VIDEO_FRAMES.load(Ordering::Relaxed);
-            if resize {
+            if let Some(plan) = &resize {
                 let ms = start_draw.map_or(0, |t| t.elapsed().as_millis());
-                let step = [650, 900, 1150, 1400, 1650, 1900];
+                let step: &[u128] = if plan == "settled" {
+                    &[900, 2500]
+                } else {
+                    &[650, 900, 1150, 1400, 1650, 1900]
+                };
                 if swaps < step.len() && ms >= step[swaps] {
                     swaps += 1;
                 }
-                view.width = 1920 + (swaps % 2) as i32;
-                view.height = 1080;
+                let change = (swaps % 2) as i32;
+                if plan == "settled" {
+                    view.width = 2048 + 2 * change;
+                    view.height = 1152 + 2 * change;
+                } else {
+                    view.width = 1920 + change;
+                    view.height = 1080;
+                }
             }
             host.draw(&gl, view).unwrap();
             // The first verified draw can win the race with delivery of
@@ -233,8 +249,8 @@ fn playback_colours() {
                     stamps.push((elapsed.as_millis(), stamp, swaps));
                 }
             }
-            if (!to_end && frames.len() >= 5) || ended || error.is_some() {
-                finished = ended;
+            if !to_end && frames.len() >= 5 {
+                finished = false;
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));

@@ -340,7 +340,7 @@ pub fn apply_player_event(
         PlayerEvent::Ended => player.status = "Playback ended".to_owned(),
         // Only here for the repaint every player event brings: that frame
         // builds the render context, or releases it after the player is left.
-        PlayerEvent::RendererAvailable | PlayerEvent::Idle => {}
+        PlayerEvent::RenderRequested | PlayerEvent::Idle => {}
         PlayerEvent::Error(message) => {
             tracing::error!(%message, "application player failed");
             player.loading = false;

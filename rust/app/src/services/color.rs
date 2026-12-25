@@ -119,11 +119,17 @@ pub enum Output {
     Hdr10,
 }
 
-// Allow modest resizing around a 1080p window without recreating the
-// Vulkan filter. The max dimension is a processing budget, not an
-// assumption about the display or the source's native resolution.
-const COMPACT_WIDTH: i64 = 2048;
-const COMPACT_HEIGHT: i64 = 1152;
+// Keep a common working size for small windows and 1080p, with one
+// block of resize headroom. Larger viewports grow in long-edge blocks.
+const BASE_WIDTH: i64 = 2048;
+const BASE_HEIGHT: i64 = 1152;
+const BLOCK: i64 = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConversionSize {
+    width: i64,
+    height: i64,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Picture {
@@ -137,7 +143,8 @@ impl Picture {
     // Read before filtering. MPV's display dimensions account for the
     // stream's pixel aspect ratio, unlike the stored image dimensions.
     pub fn scalable(mpv: &Mpv, output: Output) -> Option<Self> {
-        if output == Output::Hdr10 || !super::render::software_gl() {
+        if output == Output::Hdr10 || (!cfg!(target_os = "linux") && !super::render::software_gl())
+        {
             return None;
         }
         let picture = Self {
@@ -146,7 +153,7 @@ impl Picture {
             display_width: mpv.get_i64("video-params/dw").ok()?,
             display_height: mpv.get_i64("video-params/dh").ok()?,
         };
-        picture.scale()?;
+        picture.base_scale()?;
         #[cfg(target_os = "linux")]
         if super::vulkan::prefer_native_size() {
             return None;
@@ -154,7 +161,7 @@ impl Picture {
         Some(picture)
     }
 
-    fn scale(self) -> Option<f64> {
+    fn base_scale(self) -> Option<f64> {
         if self.width <= 0
             || self.height <= 0
             || self.display_width <= 0
@@ -162,26 +169,49 @@ impl Picture {
         {
             return None;
         }
-        let scale = (COMPACT_WIDTH as f64 / self.width as f64)
-            .min(COMPACT_HEIGHT as f64 / self.height as f64);
+        let scale =
+            (BASE_WIDTH as f64 / self.width as f64).min(BASE_HEIGHT as f64 / self.height as f64);
         (scale < 1.).then_some(scale)
     }
 
-    pub fn fits(self, (width, height): (i32, i32), letterbox: bool) -> bool {
-        let Some(scale) = self.scale() else {
-            return false;
-        };
-        let fits_width = f64::from(width) <= (self.display_width as f64 * scale).round();
-        let fits_height = f64::from(height) <= (self.display_height as f64 * scale).round();
-        // In fit mode only the limiting axis needs to fit. Zoom and
-        // stretch can use the entire viewport along both axes.
-        width > 0
-            && height > 0
-            && if letterbox {
-                fits_width || fits_height
-            } else {
-                fits_width && fits_height
+    /// None means native. Compute coverage in display pixels, then apply
+    /// that scale to the stored picture so non-square pixels stay correct.
+    pub fn conversion(
+        self,
+        (width, height): (i32, i32),
+        letterbox: bool,
+        current: Option<ConversionSize>,
+    ) -> Option<ConversionSize> {
+        let base = self.base_scale()?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let x = f64::from(width) / self.display_width as f64;
+        let y = f64::from(height) / self.display_height as f64;
+        let required = if letterbox { x.min(y) } else { x.max(y) };
+        if required >= 1. {
+            return None;
+        }
+        let edge = self.width.max(self.height);
+        let blocks = edge as f64 / BLOCK as f64;
+        let target =
+            BLOCK * ((required * blocks).ceil() as i64).max((base * blocks).floor() as i64 + 1);
+        if target >= edge {
+            return None;
+        }
+        // Never undersize on growth. On shrink, keep a slightly larger
+        // working surface to avoid reopening Vulkan at every boundary.
+        if let Some(size) = current {
+            let previous = size.width.max(size.height);
+            if previous >= target && previous - target <= previous / 16 {
+                return current;
             }
+        }
+        let even = |axis| 2 * (axis as f64 * target as f64 / (edge as f64 * 2.)).ceil() as i64;
+        Some(ConversionSize {
+            width: even(self.width),
+            height: even(self.height),
+        })
     }
 }
 
@@ -208,7 +238,7 @@ pub struct Frame {
     out_primaries: String,
     codec: String,
     pixel_format: String,
-    has_video: bool,
+    pub has_video: bool,
     legacy: bool,
 }
 
@@ -306,7 +336,7 @@ impl Route {
         matches!(self, Self::ReshapeCopy | Self::ReshapeSoftware)
     }
 
-    pub fn filter(output: Output, compact: bool) -> String {
+    pub fn filter(output: Output, conversion: Option<ConversionSize>) -> String {
         let color = match output {
             Output::Sdr | Output::Limited => {
                 "colorspace=bt709:color_primaries=bt709:color_trc=bt709"
@@ -318,12 +348,13 @@ impl Route {
         } else {
             "yuv420p10le"
         };
-        // With a software GL window the converted frames cross back to
-        // host memory and through a CPU renderer. Scale in libplacebo AFTER
-        // decoding the full source, only when the displayed picture fits the smaller conversion.
-        let size = if compact && output != Output::Hdr10 {
+        // Scale during conversion after decoding the full source. Keep
+        // original aspect and never enlarge a smaller input on reconfig.
+        let size = if let Some(ConversionSize { width, height }) = conversion
+            && output != Output::Hdr10
+        {
             format!(
-                ":w='min(iw,{COMPACT_WIDTH})':h='min(ih,{COMPACT_HEIGHT})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+                ":w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2"
             )
         } else {
             String::new()
@@ -338,7 +369,7 @@ impl Route {
     }
 
     /// Scoped to one playlist entry. No colour or hardware override survives.
-    pub fn options(self, output: Output, compact: bool) -> String {
+    pub fn options(self, output: Output, conversion: Option<ConversionSize>) -> String {
         let mut options = String::from("pause=yes");
         if output == Output::Hdr10 {
             options.push_str(",target-prim=bt.2020,target-trc=pq");
@@ -350,7 +381,7 @@ impl Route {
                 } else {
                     "no"
                 };
-                let filter = Self::filter(output, compact);
+                let filter = Self::filter(output, conversion);
                 options.push_str(&format!(",hwdec={hwdec},vf=[{filter}]"));
             }
             Self::ProbeSoftware => options.push_str(",hwdec=no"),
@@ -573,26 +604,35 @@ mod tests {
             display_width: 3840,
             display_height: 2160,
         };
-        assert!(uhd.fits((1921, 1080), true));
-        assert!(uhd.fits((2049, 1152), true));
-        assert!(!uhd.fits((2049, 1152), false));
-        assert!(!uhd.fits((2050, 1154), true));
-        assert!(!uhd.fits((3840, 2160), true));
-        assert!(!uhd.fits((0, 0), true));
-
+        let size = |width, height| Some(ConversionSize { width, height });
+        let small = size(2080, 1170);
+        for viewport in [(1921, 1080), (2048, 1152), (2049, 1152), (2050, 1154)] {
+            assert_eq!(uhd.conversion(viewport, true, None), small);
+        }
+        assert_eq!(uhd.conversion((3840, 2160), true, small), None);
+        assert_eq!(uhd.conversion((0, 0), true, None), None);
+        assert_eq!(uhd.conversion((3440, 1440), true, small), size(2560, 1440));
+        assert_eq!(uhd.conversion((3440, 1440), false, small), size(3456, 1944));
+        let larger = uhd.conversion((2561, 1442), true, small);
+        assert_eq!(larger, size(2592, 1458));
+        assert_eq!(uhd.conversion((2560, 1440), true, larger), larger);
+        assert_eq!(uhd.conversion((1920, 1080), true, larger), small);
         let anamorphic = Picture {
             display_width: 2880,
             ..uhd
         };
-        assert!(!anamorphic.fits((1600, 1200), true));
-        assert!(anamorphic.fits((1536, 1200), true));
+        assert_eq!(
+            anamorphic.conversion((1600, 1200), true, None),
+            size(2144, 1206)
+        );
+        assert_eq!(anamorphic.conversion((1536, 1200), true, None), small);
         let hd = Picture {
             width: 1920,
             height: 1080,
             display_width: 1920,
             display_height: 1080,
         };
-        assert!(!hd.fits((256, 128), true));
+        assert_eq!(hd.conversion((256, 128), true, None), None);
     }
 
     #[test]
@@ -722,26 +762,31 @@ mod tests {
         );
     }
 
+    const SMALL: Option<ConversionSize> = Some(ConversionSize {
+        width: 2048,
+        height: 1152,
+    });
+
     #[test]
-    fn only_a_small_software_viewport_limits_the_converted_sdr_frame() {
+    fn only_a_smaller_viewport_limits_the_converted_sdr_frame() {
         for route in [Route::ReshapeCopy, Route::ReshapeSoftware] {
-            let small = route.options(Output::Sdr, true);
+            let small = route.options(Output::Sdr, SMALL);
             assert!(small.contains("min(iw,2048)") && small.contains("min(ih,1152)"));
             assert!(small.contains("force_original_aspect_ratio=decrease"));
-            assert!(!route.options(Output::Sdr, false).contains(":w="));
-            assert!(!route.options(Output::Hdr10, true).contains(":w="));
+            assert!(!route.options(Output::Sdr, None).contains(":w="));
+            assert!(!route.options(Output::Hdr10, SMALL).contains(":w="));
         }
-        assert_eq!(Route::Direct.options(Output::Sdr, true), "pause=yes");
+        assert_eq!(Route::Direct.options(Output::Sdr, SMALL), "pause=yes");
     }
 
     #[test]
     fn matching_output_is_required_and_only_pq_drawables_get_pq() {
         let mut frame = mapped();
         assert_eq!(Output::default(), Output::Sdr);
-        let sdr = Route::ReshapeSoftware.options(Output::default(), true);
+        let sdr = Route::ReshapeSoftware.options(Output::default(), SMALL);
         assert!(sdr.contains("apply_dolbyvision=1") && sdr.contains("color_trc=bt709"));
         assert!(!sdr.contains("target-trc=pq"));
-        let hdr = Route::ReshapeCopy.options(Output::Hdr10, true);
+        let hdr = Route::ReshapeCopy.options(Output::Hdr10, SMALL);
         assert!(hdr.contains("target-trc=pq") && hdr.contains("color_trc=smpte2084"));
         assert_eq!(
             Route::ReshapeCopy.verify(P5, &frame, Output::Hdr10, false),
@@ -763,7 +808,7 @@ mod tests {
             );
             assert!(
                 !Route::first(Source::Hdr)
-                    .options(output, false)
+                    .options(output, None)
                     .contains("vf=")
             );
         }
@@ -772,7 +817,7 @@ mod tests {
             Err(Failure::LocalColor(Source::Hdr))
         );
         assert_eq!(
-            Route::first(Source::Auto).options(Output::Sdr, false),
+            Route::first(Source::Auto).options(Output::Sdr, None),
             "pause=yes"
         );
     }

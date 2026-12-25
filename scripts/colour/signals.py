@@ -96,6 +96,18 @@ def verify(path, *, count=None):
             raise ValueError("missing HDR10 mastering metadata")
 
 
+def replace_audio(work: Path, kind: str, *, short=False):
+    # Reuse the exact same numbered pictures. Trim only the audio input
+    # so the last video PTS falls after the final AAC packet.
+    audio = ["-t", str(NUMBERED_FRAMES / 24 - .1), "-i", "silent.m4a"] if short else []
+    tracks = ["-map", "1:a"] if short else []
+    video = work / f"{kind}.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", video, *audio, "-map", "0:v",
+                    *tracks, "-c", "copy", "remux.mkv"], cwd=work, timeout=15, check=True)
+    (work / "remux.mkv").replace(video)
+    verify(video, count=NUMBERED_FRAMES)
+
+
 def generate(work: Path, *, numbered=False, resize=False):
     count = NUMBERED_FRAMES if numbered else FRAMES
     (work / "rpu.bin").write_bytes(RPU * count)

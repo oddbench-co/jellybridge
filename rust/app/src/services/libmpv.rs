@@ -90,6 +90,7 @@ const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
 const EVENT_IDLE: c_int = 11;
 const EVENT_VIDEO_RECONFIG: c_int = 17;
+const EVENT_SEEK: c_int = 20;
 const EVENT_PLAYBACK_RESTART: c_int = 21;
 const EVENT_PROPERTY_CHANGE: c_int = 22;
 
@@ -403,6 +404,7 @@ pub enum Event<'a> {
         error: i32,
         entry: i64,
     },
+    Seek,
     PlaybackRestart,
     VideoReconfig,
     PropertyChange {
@@ -600,6 +602,7 @@ impl Mpv {
             }
             EVENT_FILE_LOADED => Event::FileLoaded,
             EVENT_VIDEO_RECONFIG => Event::VideoReconfig,
+            EVENT_SEEK => Event::Seek,
             EVENT_PLAYBACK_RESTART => Event::PlaybackRestart,
             EVENT_END_FILE if !event.data.is_null() => {
                 let end = unsafe { &*event.data.cast::<mpv_event_end_file>() };

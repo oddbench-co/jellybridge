@@ -140,13 +140,15 @@ decoding. System libmpv builds need the same filter and Dolby Vision decoding
 support. A compatible HDR10, HLG or SDR base layer can play if conversion
 fails. Profile 5 has no such base layer.
 
-The original video always decodes at full resolution. With software OpenGL,
-the converter can fit a large SDR-bound picture within 2048×1152 before the
-transfer back to the CPU, provided the displayed picture fits. It returns
-to native resolution when a larger viewport settles for 350 ms. Hardware
-OpenGL, HDR output and Linux systems reporting a discrete default Vulkan
-device retain native resolution throughout. Device type is a sizing hint.
-Actual throughput depends on the adapter, driver and output size.
+The original video always decodes at full resolution. With software OpenGL
+or an integrated Linux Vulkan device, Dolby Vision conversion to SDR can
+scale the result to cover the displayed picture before transfer back to
+the CPU. Small windows share a working size with headroom around 1080p.
+Larger windows use proportionally larger pictures up to native resolution.
+The player waits for 350 ms of stable sizing and reuses a slightly larger
+surface on small reductions. HDR output and discrete Linux Vulkan devices
+retain native resolution throughout. Device type is a sizing hint. Actual
+throughput depends on the adapter, driver and output size.
 
 If local colour handling fails, JellyBridge can request one temporary H.264
 SDR stream from Jellyfin. This requires video transcoding permission, readable
