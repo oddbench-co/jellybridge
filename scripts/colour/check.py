@@ -57,6 +57,16 @@ class Origin(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path)
+        fault = self.server.fault
+        if fault and (path.path, fault) in (
+                ("/Videos/fallback/stream", "dv403"), ("/Videos/fallback/stream", "hdr503"),
+                ("/Users/Me", "policy503"), ("/System/Configuration/Encoding", "config403"),
+                ("/Videos/fallback/main.m3u8", "playlist503"),
+                ("/Videos/fallback/hls1/main/0.ts", "segment503")):
+            if path.path.endswith("/stream"):
+                self.server.hits["fallback", "stream"] += 1
+            self.server.hits["fallback", "fault"] += 1
+            return self.send_error(int(fault[-3:]))
         if path.path == "/Users/Me":
             allowed = self.server.current in ("disabled", "fallback", "unsafe")
             self.server.hits[self.server.current, "policy"] += 1
@@ -70,7 +80,9 @@ class Origin(BaseHTTPRequestHandler):
             return self.reply(b'{"Items":[]}')
         for item, data in self.server.fixtures.items():
             stream = dict(Index=0, Type="Video", Codec="hevc", BitDepth=10, Width=256, Height=128)
-            if item in ("dv", "broken", "fallback", "unsafe", "denied", "disabled"):
+            if item == "fallback" and fault in ("hdr503", "stale"):
+                stream.update(VideoRange="HDR", VideoRangeType="HDR10")
+            elif item in ("dv", "broken", "fallback", "unsafe", "denied", "disabled"):
                 stream.update(VideoRange="HDR", VideoRangeType="DOVI", DvProfile=5,
                               DvBlSignalCompatibilityId=0, RpuPresentFlag=1, BlPresentFlag=1,
                               ElPresentFlag=0)
@@ -85,6 +97,9 @@ class Origin(BaseHTTPRequestHandler):
             if path.path == f"/Items/{item}/PlaybackInfo":
                 self.server.current = item
                 self.server.hits[item, "info"] += 1
+                if fault == "negotiate503" and item == "fallback" and self.server.hits[item, "info"] == 2:
+                    self.server.hits[item, "fault"] += 1
+                    return self.send_error(503)
                 source = dict(Id=item, Container="mkv", SupportsDirectPlay=True, MediaStreams=[stream])
                 if self.server.hits[item, "info"] == 2 and item in ("fallback", "unsafe"):
                     body = self.post
@@ -124,6 +139,9 @@ class Origin(BaseHTTPRequestHandler):
                     and query.get("playSessionId") == [f"play-{item}"]
                     and "fixture" in self.headers.get("Authorization", "")):
                 self.server.hits[item, "stop"] += 1
+                if self.server.fault == "stop503":
+                    self.server.hits[item, "fault"] += 1
+                    return self.send_error(503)
                 return self.reply(b"{}")
         self.server.unexpected.append(self.path)
         self.send_error(404)
@@ -144,18 +162,22 @@ def fallback_segments(work):
     return {key: (work / f"{key}.ts").read_bytes() for key in ("fallback", "unsafe")}
 
 
-def play(work, binary, env, items, hwdec):
+def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
+    env = env.copy()
     with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
+        server.fault = fault
         server.hits, server.unexpected = Counter(), []
         server.fixtures = {item: (work / f"{kind}.mkv").read_bytes() for item, kind in items.items()}
         if "fallback" in items:
-            server.segments = fallback_segments(work)
-            env["VK_DRIVER_FILES"] = env["VK_ICD_FILENAMES"] = str(work / "absent.json")
+            server.segments = segments or fallback_segments(work)
+            if fault not in ("dv403", "hdr503", "damaged"):
+                env["VK_DRIVER_FILES"] = env["VK_ICD_FILENAMES"] = str(work / "absent.json")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             env.update(JELLYBRIDGE_HWDEC=hwdec, JELLYBRIDGE_MUTE="1",
                        JELLYBRIDGE_MPV_OPTIONS="gpu-hwdec-interop=no",
                        FIXTURE_PORT=str(server.server_port), FIXTURE_ITEMS=",".join(items))
+            (work / "results.json").unlink(missing_ok=True)
             probe = subprocess.run([binary, "--exact", "probe::playback_colours", "--nocapture"],
                                    cwd=work, env=env, timeout=90, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
@@ -253,6 +275,52 @@ def verify_fallback(results, hits):
     print("PASS: missing Vulkan, denied or disabled fallback, authorized HLS, unsafe remux and SDR recovery.")
 
 
+def verify_failures(work, binary, env, hwdec):
+    segments = fallback_segments(work)
+    # A server that missed the RPU can label unconverted IPT pixels BT.709.
+    # Generate that negative control independently of any real Jellyfin encoder.
+    subprocess.run(["ffmpeg", "-v", "error", "-i", "broken.mkv", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-crf", "5", "-x264-params",
+                    "colorprim=bt709:transfer=bt709:colormatrix=bt709", "wrong.ts"],
+                   cwd=work, timeout=15, check=True)
+    wrong = {"fallback": (work / "wrong.ts").read_bytes()}
+    errors = []
+    for fault in ("dv403", "hdr503", "damaged", "stale", "policy503", "config403",
+                  "negotiate503", "playlist503", "segment503", "stop503"):
+        kind = {"hdr503": "hdr", "damaged": "broken"}.get(fault, "dv")
+        contradiction = fault in ("damaged", "stale")
+        items = {"fallback": kind, "recovery": "sdr"}
+        results, hits = play(work, binary, env, items, hwdec, fault=fault,
+                             segments=wrong if contradiction else segments)
+        if [r["id"] for r in results] != list(items):
+            raise SystemExit(f"{fault}: missing results")
+        first, recovery = results
+        info, streams, playlist, stop, injected = (
+            hits["fallback", key] for key in ("info", "stream", "playlist", "stop", "fault"))
+        print(f"{fault}: info={info} streams={streams} playlist={playlist} stop={stop} "
+              f"faults={injected} loads={first['loads']} frames={len(first['frames'])}")
+        if not contradiction and injected != 1:
+            errors.append(f"{fault}: expected one failed request, saw {injected}")
+        if not 1 <= info <= 2 or streams > 3 or playlist > 1 or stop > 1:
+            errors.append(f"{fault}: unexpected negotiation or retries")
+        if contradiction and (not streams or playlist):
+            errors.append(f"{fault}: must inspect source and refuse unsafe HLS")
+        if fault in ("dv403", "hdr503", "policy503", "config403") and info != 1:
+            errors.append(f"{fault}: unexpected transcode request")
+        if fault in ("segment503", "stop503") and stop != 1:
+            errors.append(f"{fault}: expected one transcode cleanup")
+        if fault != "stop503" and (first["loads"] or first["frames"] or not first["error"]):
+            bars = first["frames"][-1] if first["frames"] else None
+            errors.append(f"{fault}: expected refusal before playback, RGB={bars}")
+        for row in (results if fault == "stop503" else [recovery]):
+            if row["error"] or row["loads"] != 1 or len(row["frames"]) < 4 or any(
+                    colours("sdr", signals.order("sdr", bars)) for bars in row["frames"][-3:]):
+                errors.append(f"{fault}: failed SDR playback for {row['id']}")
+    if errors:
+        raise SystemExit("FAILED\n" + "\n".join(errors))
+    print("PASS: source and fallback failures, conflicting metadata, teardown and SDR recovery.")
+
+
 def reference(work, env):
     # This is an independent fixture sanity check, never a JellyBridge pass.
     (work / "grab.lua").write_text("""
@@ -291,9 +359,11 @@ end)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference-only", action="store_true",
-                        help="validate signals separately using mpv gpu-next under Xvfb")
-    parser.add_argument("--fallback", action="store_true", help="disable Vulkan and exercise Jellyfin SDR fallback")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--reference-only", action="store_true",
+                       help="validate signals separately using mpv gpu-next under Xvfb")
+    modes.add_argument("--fallback", action="store_true", help="disable Vulkan and exercise Jellyfin SDR fallback")
+    modes.add_argument("--failures", action="store_true", help="inject local and server fallback failures")
     parser.add_argument("--lib-dir", type=Path, help="directory with the libmpv.so.2 to test")
     parser.add_argument("--hwdec", choices=("no", "auto-copy"), default="no")
     args = parser.parse_args()
@@ -315,6 +385,8 @@ def main():
             env["LD_LIBRARY_PATH"] = str(lib_dir)
         if args.reference_only:
             reference(work, env)
+        elif args.failures:
+            verify_failures(work, build(work), env, args.hwdec)
         elif args.fallback:
             items = {"denied": "dv", "disabled": "dv", "fallback": "dv",
                      "unsafe": "dv", "recovery": "sdr"}

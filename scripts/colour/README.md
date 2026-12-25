@@ -8,6 +8,7 @@ python3 scripts/colour/check.py
 python3 scripts/colour/check.py --reference-only
 python3 scripts/colour/check.py --hwdec auto-copy
 python3 scripts/colour/check.py --fallback
+python3 scripts/colour/check.py --failures
 ```
 
 Use Python 3.10+, the pinned Rust toolchain with the locked crates cached,
@@ -31,6 +32,23 @@ an HDR remux that must be refused and checks SDR recovery. Both HLS sessions
 must be stopped by ID. This test needs FFmpeg with libx264. All HTTP
 responses are fixtures. It does not test a real Jellyfin encoder, a physical
 HDR monitor or native Dolby Vision output.
+
+`--failures` also needs libx264. Run the normal colour check first to confirm
+local conversion works. Each case starts a fresh player with transcoding
+allowed and checks the next SDR item on the same player.
+
+- A 403 on a Profile 5 stream or 503 on an HDR10 stream must not start a
+  transcode. The original, damaged Profile 5 control must still be refused
+  when the server offers HLS.
+- With Vulkan disabled, the server calls a real Profile 5 signal HDR10.
+  The client must reject this fallback if the server still misses Dolby
+  Vision. For this case and the damaged control, the fixture deliberately
+  labels unconverted IPT pixels as BT.709 H.264. This exposes unsafe
+  playback even when all output tags look correct.
+- With Vulkan disabled, fail each of the policy, encoding settings,
+  negotiation, playlist, segment and stop requests in turn. Check refusal
+  before playback, cleanup after a failed segment and recovery after a
+  failed stop. The stop check proves the client attempted the DELETE.
 
 ## What runs
 
