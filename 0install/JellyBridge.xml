@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface xmlns="http://zero-install.sourceforge.net/2004/injector/interface"
+           uri="https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/0install/JellyBridge.xml">
+  <name>JellyBridge</name>
+  <summary>Open source desktop player for Jellyfin</summary>
+  <description>Browse your Jellyfin library and play videos in a native window using embedded mpv. Requires a Linux desktop with glibc 2.35 or later and XKB support for X11 when using X11.</description>
+  <homepage>https://jellybridge.oddbench.co</homepage>
+  <icon type="image/png" href="https://raw.githubusercontent.com/oddbench-co/jellybridge/v0.1.0/rust/app/assets/icon.png"/>
+  <category>AudioVideo</category>
+  <group arch="Linux-x86_64" license="GPL-3.0-or-later">
+    <command name="run" path="usr/bin/jellybridge"/>
+    <implementation id="sha256new_HZZLF6NHON4HKIJDUNNLZNGUOZ3MNGCTIR7R22MVKSKVFBFN6ZFQ"
+                    version="0.1.0" released="2026-12-26" stability="stable">
+      <manifest-digest sha256new="HZZLF6NHON4HKIJDUNNLZNGUOZ3MNGCTIR7R22MVKSKVFBFN6ZFQ"/>
+      <archive href="https://github.com/oddbench-co/jellybridge/releases/download/v0.1.0/jellybridge-0.1.0-x86_64.tar.gz"
+               size="20784432" extract="jellybridge-0.1.0-x86_64"/>
+    </implementation>
+  </group>
+</interface>
+<!-- Base64 Signature
+iQIzBAABCgAdFiEELY92kQeIwKdHTMsx6P5HigT3XDkFAmswRNEACgkQ6P5HigT3XDn/LhAA1EsX
+jwG7wVi2QiMACqm3Ve24lJEHNaQR9dbmLbCVs/9ojdb8uRBHXvsjazbbVZQUWdo/yHj22yM3o8dl
+jxTM6fzuNrpphUHDrwXINYMTY4/3zHoKG36kLmeoWxfA7dHULeVenudiDNUMbEUzKBT778fHpR3L
+rXdB3xKE8EIMU5zukhRG7gh4gDPCgzPaYnBpNLfQsL6DEoJYWR/DJZsGVkyHTYIjtHCuzhpNcwVk
+UpYmQhpYMQ+pheZd68T9xdN8YxiPCcFD40iTtlJBaMxbAlbvMGS8Ba8GDUfg5xt5wROloYoWCfSM
+TlwwmGCEk6gFI98Wao04jf90uMg/twYmcQvNxtdPMYNenJwuBqBwdl3AKlevyco1e8B6pkurFWnM
+bkXN5WV5cenlGFhOC7qm8QmHdowBKBR3PqsqjRummoI4LjebfxscSfGTs3xMSR0Hi+Hf2xCl47cb
+aIrK92Nuojj7Pvolm/LPI7rqcZgSRYv5D5mP6R7hH9EtQabQNJRxcSXq261Da3gx/mF0duox02lk
+l5v3mOa6nmxi+YxDi243NjRkGFgdXacY9hJnXcdCRSFu9F8N8J819/qvDPaQfdniXiQGSj/qByc2
+duE4L/gKd9+WPdFXYnlYPEaOdGWgofq7icunlC5L/VFnSBiPD3FN9b5L2oDOWf/9DQgTvD0=
+-->
