@@ -14,6 +14,13 @@ Build from a clean checkout with `scripts/build-linux.sh` and
 `scripts/package-linux.sh`. Update a separate checkout of the package branch
 using the same key as the installation guide.
 
+For a packaging-only update use, for example,
+`JELLYBRIDGE_PKGREL=2 scripts/package-linux.sh deb rpm arch`. Keep the old
+artifacts available for clients with cached indexes. Update the Nix flake's
+DEB path on the package branch and run `nix flake check` and `nix build`.
+When the upstream version changes, also update the URL, version and SHA-256
+in `Formula/jellybridge.rb` on main and run `brew test jellybridge`.
+
 - For APT, put the DEB in `apt/`, run `apt-ftparchive packages .` there and
   write `Packages` and `Packages.gz`. Create `Release` with
   `apt-ftparchive release .` in a temporary file outside that directory.

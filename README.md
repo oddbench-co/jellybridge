@@ -69,9 +69,9 @@ administration; music and books can be browsed but have no dedicated player.
 
 ## Install
 
-Use the [signed Linux repositories](docs/INSTALL-LINUX.md) for automatic
-updates through APT, DNF, Zypper, pacman or Flatpak. To install for your
-user with Flatpak, run
+Use the [Linux installation guide](docs/INSTALL-LINUX.md) for APT, DNF,
+Zypper, pacman, Flatpak, Nix or Homebrew. To install for your user with
+Flatpak, run
 
 ```sh
 flatpak install --user --from https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/jellybridge.flatpakref

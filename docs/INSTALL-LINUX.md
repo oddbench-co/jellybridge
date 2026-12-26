@@ -18,6 +18,30 @@ flatpak run co.oddbench.JellyBridge
 The app comes from JellyBridge. Flatpak can also offer to install the
 Freedesktop runtime from Flathub.
 
+## Nix
+
+On x86-64 NixOS with flakes enabled, use the project's
+[Nix flake](https://github.com/oddbench-co/jellybridge/blob/linux-packages/flake.nix).
+
+```sh
+nix profile install github:oddbench-co/jellybridge/linux-packages
+```
+
+To try it without installing, use `nix run github:oddbench-co/jellybridge/linux-packages`.
+
+## Homebrew on Linux
+
+The [project tap](../Formula/jellybridge.rb) uses the portable release and
+your desktop's graphics, audio and font libraries. It needs glibc 2.35 or
+newer. On minimal X11 desktops, install the distribution's XKB support
+for X11 as well, such as `libxkbcommon-x11-0` on Debian or Ubuntu.
+
+```sh
+brew tap oddbench-co/jellybridge https://github.com/oddbench-co/jellybridge.git
+brew install oddbench-co/jellybridge/jellybridge
+jellybridge
+```
+
 ## Check the signing key for native packages
 
 For the commands below, use a terminal with curl and GnuPG installed.

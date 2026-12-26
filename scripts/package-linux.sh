@@ -19,6 +19,9 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$PROJECT_DIR/rust/app/Cargo.toml
 BUNDLE="$PROJECT_DIR/target/linux/bundle"
 DIST="$PROJECT_DIR/target/linux/dist"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/jellybridge-linux-build"
+# Rebuild native packages for a dependency fix without changing the app version.
+PKGREL="${JELLYBRIDGE_PKGREL:-1}"
+[[ "$PKGREL" =~ ^[1-9][0-9]*$ ]] || { echo "invalid package revision" >&2; exit 2; }
 FORMATS=("$@"); [[ ${#FORMATS[@]} -gt 0 ]] || FORMATS=(deb rpm appimage flatpak tar arch)
 for f in "${FORMATS[@]}"; do
     [[ "$f" == arch || -x "$BUNDLE/usr/bin/jellybridge" ]] || { echo "run scripts/build-linux.sh first" >&2; exit 2; }
@@ -28,11 +31,12 @@ mkdir -p "$DIST" "$CACHE/tools"
 # docker needs files handed back.
 OWNER=""; [[ "$ENGINE" == *docker ]] && OWNER="$(id -u):$(id -g)"
 run() { # image, script; /src is the repo
-    "$ENGINE" run --rm -v "$PROJECT_DIR:/src" -v "$CACHE:/cache" -e VERSION="$VERSION" -e OWNER="$OWNER" "$1" bash -euc "$2"
+    "$ENGINE" run --rm -v "$PROJECT_DIR:/src" -v "$CACHE:/cache" -e VERSION="$VERSION" -e PKGREL="$PKGREL" -e OWNER="$OWNER" "$1" bash -euc "$2"
 }
 
 deb() {
     run docker.io/library/ubuntu:22.04 '
+        if [[ "$PKGREL" != 1 ]]; then VERSION="$VERSION-$PKGREL"; fi
         root=/tmp/pkg; rm -rf $root; cp -a /src/target/linux/bundle $root; mkdir -p $root/DEBIAN
         doc=$root/usr/share/doc/jellybridge
         cat "$doc/THIRD-PARTY-NOTICES.md" "$doc/LICENSE" > "$doc/copyright"
@@ -46,7 +50,7 @@ Installed-Size: $size
 Section: video
 Priority: optional
 Homepage: https://github.com/oddbench-co/jellybridge
-Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libfontconfig1, libfreetype6, libharfbuzz0b, libfribidi0, libdrm2, liblcms2-2, libasound2 | libasound2t64, libpulse0, zlib1g, libxkbcommon0, libwayland-client0, libwayland-egl1, libx11-6, libxcursor1, libxi6, libxrandr2, hicolor-icon-theme
+Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libfontconfig1, libfreetype6, libharfbuzz0b, libfribidi0, libdrm2, liblcms2-2, libasound2 | libasound2t64, libpulse0, zlib1g, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libx11-6, libxcursor1, libxi6, libxrandr2, hicolor-icon-theme
 Recommends: mesa-va-drivers | va-driver-all | va-driver
 Description: Open source desktop client for Jellyfin
  JellyBridge (GPL-3.0-or-later) browses and plays your Jellyfin library
@@ -59,7 +63,7 @@ CONTROL
 rpm() {
     run registry.fedoraproject.org/fedora:latest '
         dnf -q -y install rpm-build >/dev/null
-        rpmbuild -bb --quiet --define "_topdir /tmp/rpm" --define "jb_version $VERSION" \
+        rpmbuild -bb --quiet --define "_topdir /tmp/rpm" --define "jb_version $VERSION" --define "jb_release $PKGREL" \
             --define "jb_bundle /src/target/linux/bundle" /src/packaging/linux/jellybridge.spec
         cp /tmp/rpm/RPMS/x86_64/*.rpm /src/target/linux/dist/
         [[ -z "$OWNER" ]] || chown $OWNER /src/target/linux/dist/*.rpm'
@@ -131,7 +135,7 @@ arch() {
     local src="$DIST/.arch-src"
     rm -rf "$src"; mkdir -p "$src" "$CACHE/arch-cargo"
     git -C "$PROJECT_DIR" archive --format=tar.gz --prefix="jellybridge-$VERSION/" -o "$src/jellybridge-$VERSION.tar.gz" HEAD
-    cp "$PROJECT_DIR/packaging/arch/PKGBUILD" "$src/"
+    sed "s/^pkgrel=.*/pkgrel=$PKGREL/" "$PROJECT_DIR/packaging/arch/PKGBUILD" > "$src/PKGBUILD"
     "$ENGINE" run --rm -v "$src:/pkg:ro" -v "$CACHE/arch-cargo:/home/builder/.cargo/registry" \
         -v "$DIST:/dist" -e OWNER="$OWNER" docker.io/library/archlinux:latest bash -euc '
         pacman -Syu --noconfirm --needed -q base-devel rust imagemagick >/dev/null 2>&1

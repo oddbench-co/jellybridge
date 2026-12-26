@@ -54,6 +54,7 @@ parts:
       - libfreetype6
       - libdrm2
       - libxkbcommon0
+      - libxkbcommon-x11-0
       - libxcursor1
       - libxi6
       - libxrandr2
