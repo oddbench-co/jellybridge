@@ -1,0 +1,36 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64
+Date: Sat, 26 Dec 2026 17:45:32 +0000
+Label: JellyBridge
+Origin: Oddbench
+MD5Sum:
+ a6cb36ec74fb137e0bba6d390e2767dd             1083 Packages
+ 13ee89261888919fbd8e49fdfe6332a3              700 Packages.gz
+SHA1:
+ 9e0a96dcfd17cd6cd71d2bae158194504764ef9a             1083 Packages
+ 8a8d2a8b71a5cacd73d4f958317ffd89442d704e              700 Packages.gz
+SHA256:
+ b3182ef80dff76675549afcb0cbf39d24f550af626d471fab340d3e34f0a7eae             1083 Packages
+ 907809aa4ee638c5b2508b5704a2bd2d1ac85d52aaa3e7733981207746ca60a2              700 Packages.gz
+SHA512:
+ 39e28e59cad6e82fca813f8458907e52a6a2359b7a562c69fbbb5a0759bc0bd45466eb568655aab7e7bdd7b0a288742b5cbc08d3d69737055e7cd8562fbd8136             1083 Packages
+ 8514e7daaa336c5490e64af1bd63dfe9de087f002af073abafb900e07a7523ff314464997ae4be5b792ef5e6c5ea46873de39596aefa00885bc3f6eaf22c3bd8              700 Packages.gz
+
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEELY92kQeIwKdHTMsx6P5HigT3XDkFAmsv/UgACgkQ6P5HigT3
+XDk8+w/9HMzbt3mWusPy33O/b6JhYrebvkB/dWQOXqBI4U+Fp8BaFts45jiSVMCA
+YHZmX381YRNjqnhe3GqOn24WRiKssPK7C4Xgs/zSf43Puqxy7iz4KzrnelWDMCA7
+7ZqZyCfCgA/+modXrO/4z6W54bK51zh7wVoBbqIcl0Ytn3s4CiQVY64iPPwnhS5l
+AEjLil+VDZ4H/AYudlGjSxcw6Sf5vRX/wmubu99DSbkypPjJcbgQwZQIk6gD3YXb
+XtNuyp9zNhZ7zR4G40VFB4PrLRoVHyJPzhzFbAz0TuLHAj8qKjIX7Qhhvh3Xk7UE
+cwA6d6yZaB7XnOf0t6r4WIcuOlrxYDAjA/dutTaCfvF9Frl4ClFtbuwzXBoSU9hT
+qbs0RQC8BwJ2GNN2ejoFyMTCuBSk4rqOtjhAiR+M3e6iCCC1y1l1eEBZDLSe7MMH
+MHa13mnU4oE3+OvlwedamRJ6M97ZO85XK1ld1NiN1uDn2lt1gYTzqRn3PVBMPKr8
+mICs6cPO/appiU1KIxjz42VityVvs0kbyPjvD0/bKdZocxQBhOpqXp6IqyIN4+K1
+iCWofWOLMfwvSSrQHKVPKml6jxeShxIrPmZGPeP5BerwvAETK4cqhBjXAU38Tz2B
+5+jZc+cabYKSdKnJvtjiTUKXM3fO8GIp1En43KeKF3vVBUh2vwE=
+=vsrX
+-----END PGP SIGNATURE-----

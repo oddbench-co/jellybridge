@@ -1,0 +1,5 @@
+Types: deb
+URIs: https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/apt/
+Suites: ./
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/jellybridge.asc
