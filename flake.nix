@@ -9,7 +9,7 @@
       jellybridge = pkgs.stdenvNoCC.mkDerivation {
         pname = "jellybridge";
         version = "0.1.0";
-        src = ./apt/jellybridge_0.1.0_amd64.deb;
+        src = ./apt/jellybridge_0.1.0-2_amd64.deb;
         nativeBuildInputs = [ pkgs.dpkg pkgs.autoPatchelfHook ];
         buildInputs = with pkgs; [
           stdenv.cc.cc.lib alsa-lib fontconfig freetype fribidi harfbuzz

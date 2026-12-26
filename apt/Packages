@@ -1,18 +1,18 @@
 Package: jellybridge
 Architecture: amd64
-Version: 0.1.0
+Version: 0.1.0-2
 Priority: optional
 Section: video
 Maintainer: Oddbench <support@oddbench.co>
 Installed-Size: 47152
-Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libfontconfig1, libfreetype6, libharfbuzz0b, libfribidi0, libdrm2, liblcms2-2, libasound2 | libasound2t64, libpulse0, zlib1g, libxkbcommon0, libwayland-client0, libwayland-egl1, libx11-6, libxcursor1, libxi6, libxrandr2, hicolor-icon-theme
+Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libfontconfig1, libfreetype6, libharfbuzz0b, libfribidi0, libdrm2, liblcms2-2, libasound2 | libasound2t64, libpulse0, zlib1g, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libx11-6, libxcursor1, libxi6, libxrandr2, hicolor-icon-theme
 Recommends: mesa-va-drivers | va-driver-all | va-driver
-Filename: ./jellybridge_0.1.0_amd64.deb
-Size: 15726644
-MD5sum: 58d8fda9c0fece5a57c7e7f86f45b5eb
-SHA1: b45d7982ae97c9fb9bf9674b49db38aec5810a83
-SHA256: a1bbaa61dcd0e5afcec72354ed345de78f18e3708c6cbc3e2e3810c3bcc37824
-SHA512: 11c871436bbd018471084a3d4248a3e10f9fdad11cf2601d288980271709d722baeb8948ae4251daca77a89cc3f8054801addef398e5a6664496095a9a74a3ff
+Filename: ./jellybridge_0.1.0-2_amd64.deb
+Size: 15725940
+MD5sum: 46a873f503ad9eb4b260ac8b955b3ef7
+SHA1: 6e5fc85e7db0d112acb7de1a82d78d1ae68a9c5b
+SHA256: d503d229b368f4d3d757b307e1d853315fef4351cc975bdef614ced76af5e2da
+SHA512: 341a3c43d2b1f1642d8b7fe190083360027d50ac9486d280e1f910491262768251ab4187aafd570df847c490b2bd4b33901ed5af8a102d29eba539a45d014e9b
 Homepage: https://github.com/oddbench-co/jellybridge
 Description: Open source desktop client for Jellyfin
  JellyBridge (GPL-3.0-or-later) browses and plays your Jellyfin library
