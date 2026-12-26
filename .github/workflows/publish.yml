@@ -68,6 +68,11 @@ jobs:
     env:
       VERSION: ${{ needs.release.outputs.version }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/store-access.py
+          sparse-checkout-cone-mode: false
       - name: Download and verify the release snap
         env:
           GH_TOKEN: ${{ github.token }}
@@ -79,11 +84,12 @@ jobs:
           awk -v file="$file" '$2 == file { print $1 "  " file }' SHA256SUMS.txt | sha256sum --check -
       - name: Check Snap Store access and publish to latest/stable
         env:
-          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+          STORE_READ_KEY: ${{ secrets.STORE_READ_KEY }}
+          STORE_STATE_KEY: ${{ secrets.STORE_STATE_KEY }}
+          STORE_REMOTE: ${{ secrets.STORE_REMOTE }}
         run: |
-          : "${SNAPCRAFT_STORE_CREDENTIALS:?Missing Snap Store credentials}"
           # Canonical Snapcraft 8.14.5 supports the scoped Candid login.
-          docker run --rm -i -v "$PWD/snap-dist:/release:ro" \
+          /usr/bin/python3 -I scripts/store-access.py snap docker run --rm -i -v "$PWD/snap-dist:/release:ro" \
             -e VERSION -e VERIFY_ONLY -e SNAPCRAFT_STORE_CREDENTIALS -e SNAPCRAFT_STORE_AUTH=candid \
             --entrypoint /bin/bash \
             ghcr.io/canonical/snapcraft@sha256:c193d3fe0163910272b2df504c2d3c848d6f9b4c7b6d0ddeab9c988a62863b6a \
@@ -163,21 +169,26 @@ jobs:
     steps:
       - name: Check the tagged spec and vendored sources
         run: |
-          dnf -qy install python3-copr
+          dnf -qy install python3-copr python3-cryptography git-core openssh-clients
           curl --retry 3 -fsSL "$SPEC" -o jellybridge.spec
           [[ "$(awk '$1 == "Name:" {print $2}' jellybridge.spec)" == jellybridge ]]
           [[ "$(awk '$1 == "Version:" {print $2}' jellybridge.spec)" == "$VERSION" ]]
           [[ "$(awk '$1 == "License:" {print $2}' jellybridge.spec)" == GPL-3.0-or-later ]]
           curl --retry 3 -fsSLI -o /dev/null \
             "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/jellybridge-$VERSION-vendor.tar.xz"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/store-access.py
+          sparse-checkout-cone-mode: false
       - name: Check build permission and submit the tagged spec
-        shell: python3 -u {0}
         env:
-          COPR_LOGIN: ${{ secrets.COPR_LOGIN }}
-          COPR_USERNAME: ${{ secrets.COPR_USERNAME }}
-          COPR_TOKEN: ${{ secrets.COPR_TOKEN }}
+          STORE_READ_KEY: ${{ secrets.STORE_READ_KEY }}
+          STORE_STATE_KEY: ${{ secrets.STORE_STATE_KEY }}
+          STORE_REMOTE: ${{ secrets.STORE_REMOTE }}
           COPR_PROJECT: ${{ vars.COPR_PROJECT || 'oddbench/jellybridge' }}
         run: |
+          /usr/bin/python3 -I scripts/store-access.py copr python3 -I -u - <<'PY'
           import os
           from copr.v3 import Client
           from copr.v3.helpers import wait, succeeded
@@ -200,3 +211,4 @@ jobs:
               print(f"Waiting for COPR build {build.id}.")
               if not succeeded(wait(build)):
                   raise SystemExit(f"COPR build {build.id} did not succeed")
+          PY
