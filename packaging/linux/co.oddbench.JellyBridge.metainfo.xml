@@ -10,10 +10,10 @@
   </developer>
   <description>
     <p>
-      JellyBridge browses and plays your Jellyfin library in a fast native window:
+      JellyBridge is an open source desktop client for browsing and playing your Jellyfin library.
+      It includes
       home, libraries, search, detail pages and a full player with subtitles and
-      hardware-accelerated decoding. All common video codecs are included, so
-      nothing else needs to be installed.
+      hardware-accelerated decoding.
     </p>
     <p>
       It follows the layout of Jellyfin's own web app, so everything is where you
@@ -83,10 +83,10 @@
     <keyword>mpv</keyword>
   </keywords>
   <releases>
-    <release version="0.1.0" date="2026-10-15">
+    <release version="0.1.0" date="2026-12-26">
       <url type="details">https://github.com/oddbench-co/jellybridge/releases/tag/v0.1.0</url>
       <description>
-        <p>First release: browsing, search, detail pages and playback with the bundled mpv, on Linux, Windows and macOS.</p>
+        <p>First Linux release with library browsing, search, playback through mpv and remembered audio and subtitle choices.</p>
       </description>
     </release>
   </releases>

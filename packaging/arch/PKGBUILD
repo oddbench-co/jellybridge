@@ -43,5 +43,6 @@ package() {
             "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/co.oddbench.JellyBridge.png"
     done
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -m644 rust/app/assets/fonts/LICENSE-NotoSans.txt rust/app/assets/LICENSE-MaterialIcons.txt "$pkgdir/usr/share/licenses/$pkgname/"
     install -Dm644 THIRD-PARTY-NOTICES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.md"
 }

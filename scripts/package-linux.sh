@@ -2,12 +2,13 @@
 # Wraps the portable bundle from scripts/build-linux.sh into installable
 # packages, each built in a throwaway container (podman or docker):
 #
-#   scripts/package-linux.sh [deb|rpm|appimage|tar|arch|snap ...]   (default: all but snap)
+#   scripts/package-linux.sh [deb|rpm|appimage|flatpak|tar|arch|snap ...]   (default: all but snap)
 #
 # Output in target/linux/dist/:
 #   jellybridge_<v>_amd64.deb          Ubuntu, Debian, Mint, Pop!_OS, elementary
 #   jellybridge-<v>-1.x86_64.rpm       Fedora, openSUSE
 #   JellyBridge-<v>-x86_64.AppImage    any distro, no install (+ .zsync for AppImageUpdate)
+#   JellyBridge-<v>-x86_64.flatpak     standalone Flatpak bundle
 #   jellybridge-<v>-x86_64.tar.gz      ~/.local install via install.sh
 #   jellybridge-<v>-1-x86_64.pkg.tar.zst  Arch, Manjaro, EndeavourOS (system mpv)
 #   jellybridge_<v>_amd64.snap         the Snap Store package (snap/snapcraft.yaml)
@@ -18,7 +19,7 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$PROJECT_DIR/rust/app/Cargo.toml
 BUNDLE="$PROJECT_DIR/target/linux/bundle"
 DIST="$PROJECT_DIR/target/linux/dist"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/jellybridge-linux-build"
-FORMATS=("$@"); [[ ${#FORMATS[@]} -gt 0 ]] || FORMATS=(deb rpm appimage tar arch)
+FORMATS=("$@"); [[ ${#FORMATS[@]} -gt 0 ]] || FORMATS=(deb rpm appimage flatpak tar arch)
 for f in "${FORMATS[@]}"; do
     [[ "$f" == arch || -x "$BUNDLE/usr/bin/jellybridge" ]] || { echo "run scripts/build-linux.sh first" >&2; exit 2; }
 done
@@ -33,6 +34,8 @@ run() { # image, script; /src is the repo
 deb() {
     run docker.io/library/ubuntu:22.04 '
         root=/tmp/pkg; rm -rf $root; cp -a /src/target/linux/bundle $root; mkdir -p $root/DEBIAN
+        doc=$root/usr/share/doc/jellybridge
+        cat "$doc/THIRD-PARTY-NOTICES.md" "$doc/LICENSE" > "$doc/copyright"
         size=$(du -sk $root/usr | cut -f1)
         cat > $root/DEBIAN/control <<CONTROL
 Package: jellybridge
@@ -45,9 +48,9 @@ Priority: optional
 Homepage: https://github.com/oddbench-co/jellybridge
 Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libfontconfig1, libfreetype6, libharfbuzz0b, libfribidi0, libdrm2, liblcms2-2, libasound2 | libasound2t64, libpulse0, zlib1g, libxkbcommon0, libwayland-client0, libwayland-egl1, libx11-6, libxcursor1, libxi6, libxrandr2, hicolor-icon-theme
 Recommends: mesa-va-drivers | va-driver-all | va-driver
-Description: Native desktop client for Jellyfin
- JellyBridge browses and plays your Jellyfin library in a fast native
- window. All common video codecs are included.
+Description: Open source desktop client for Jellyfin
+ JellyBridge (GPL-3.0-or-later) browses and plays your Jellyfin library
+ in a native window. Includes mpv and codecs.
 CONTROL
         dpkg-deb --root-owner-group -Zxz --build $root /src/target/linux/dist/jellybridge_${VERSION}_amd64.deb >/dev/null
         [[ -z "$OWNER" ]] || chown $OWNER /src/target/linux/dist/*.deb'
@@ -84,6 +87,33 @@ appimage() {
         [[ -z "$OWNER" ]] || chown $OWNER $out $out.zsync'
 }
 
+flatpak() {
+    # A standalone release download. The runtime comes from Flathub.
+    run docker.io/library/ubuntu:24.04 '
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends flatpak appstream-compose >/dev/null
+        id=co.oddbench.JellyBridge
+        runtime=26.08
+        mkdir -p /tmp/app
+        cp -a /src/target/linux/bundle/usr /tmp/app/files
+        cd /tmp/app
+        cat > metadata <<META
+[Application]
+name=$id
+runtime=org.freedesktop.Platform/x86_64/$runtime
+sdk=org.freedesktop.Sdk/x86_64/$runtime
+META
+        appstreamcli compose --no-net --prefix=/ --origin="$id" --result-root=files --data-dir=files/share/app-info/xmls --icons-dir=files/share/app-info/icons/flatpak --components="$id" files
+        flatpak build-finish --command=jellybridge --share=network --share=ipc \
+            --socket=wayland --socket=fallback-x11 --socket=pulseaudio --device=dri /tmp/app
+        # The builder runs in an isolated container without nested bubblewrap.
+        flatpak build-export --disable-sandbox /tmp/repo /tmp/app stable
+        out="/src/target/linux/dist/JellyBridge-$VERSION-x86_64.flatpak"
+        flatpak build-bundle /tmp/repo "$out" "$id" stable \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+        [[ -z "$OWNER" ]] || chown $OWNER "$out"'
+}
+
 tar_() {
     local name="jellybridge-$VERSION-x86_64" tmp
     tmp="$(mktemp -d)"
@@ -108,7 +138,7 @@ arch() {
         useradd -m builder 2>/dev/null || true; chown -R builder /home/builder
         cp -r /pkg /home/builder/pkg && chown -R builder /home/builder/pkg
         cd /home/builder/pkg
-        su builder -c "PKGDEST=/tmp/out makepkg --skipchecksums --nodeps --noconfirm -f >/tmp/makepkg.log 2>&1" \
+        su builder -c "PACKAGER=\"Oddbench <support@oddbench.co>\" PKGDEST=/tmp/out makepkg --skipchecksums --nodeps --noconfirm -f >/tmp/makepkg.log 2>&1" \
             || { tail -30 /tmp/makepkg.log; exit 1; }
         cp /tmp/out/*.pkg.tar.zst /dist/; [[ -z "$OWNER" ]] || chown $OWNER /dist/*.pkg.tar.zst'
     rm -rf "$src"
@@ -147,7 +177,7 @@ snap() {
 for f in "${FORMATS[@]}"; do
     echo "== $f"
     case "$f" in
-        deb) deb ;; rpm) rpm ;; appimage) appimage ;; tar) tar_ ;; arch) arch ;; snap) snap ;;
+        deb) deb ;; rpm) rpm ;; appimage) appimage ;; flatpak) flatpak ;; tar) tar_ ;; arch) arch ;; snap) snap ;;
         *) echo "unknown format: $f" >&2; exit 2 ;;
     esac
 done

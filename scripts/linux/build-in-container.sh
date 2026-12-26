@@ -188,8 +188,8 @@ build_native
 export PATH="/root/.cargo/bin:$PATH" RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
 command -v rustup >/dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain none >/dev/null
 cd /src
-CARGO_TARGET_DIR=/src/target/linux/cargo cargo build --release --locked -p jellybridge-app 2>&1 \
-    | grep -E '^(error|warning)|-->|Finished' || true
+CARGO_TARGET_DIR=/src/target/linux/cargo scripts/cargo-env.sh build --release --locked -p jellybridge-app 2>&1 \
+    | sed '/^ *Compiling /d'
 BIN=/src/target/linux/cargo/release/jellybridge
 [[ -x "$BIN" ]]
 
@@ -216,6 +216,17 @@ for size in 32 48 64 128 256 512; do
 done
 install -Dm644 /src/LICENSE "$BUNDLE/usr/share/doc/jellybridge/LICENSE"
 install -Dm644 /src/THIRD-PARTY-NOTICES.md "$BUNDLE/usr/share/doc/jellybridge/THIRD-PARTY-NOTICES.md"
+licenses="$BUNDLE/usr/share/doc/jellybridge/licenses"
+install -d "$licenses"
+install -m644 rust/app/assets/fonts/LICENSE-NotoSans.txt rust/app/assets/LICENSE-MaterialIcons.txt "$licenses/"
+# Use the notices from the exact releases linked into the portable player.
+tar -xOf "$SOURCES/mpv-$MPV.tar.gz" "mpv-$MPV/LICENSE.LGPL" > "$licenses/mpv.txt"
+tar -xOf "$SOURCES/ffmpeg-$FFMPEG.tar.xz" "ffmpeg-$FFMPEG/COPYING.LGPLv2.1" > "$licenses/FFmpeg.txt"
+tar -xOf "$SOURCES/dav1d-$DAV1D.tar.gz" "dav1d-$DAV1D/COPYING" > "$licenses/dav1d.txt"
+tar -xOf "$SOURCES/libass-$LIBASS.tar.xz" "libass-$LIBASS/COPYING" > "$licenses/libass.txt"
+tar -xOf "$SOURCES/libdisplay-info-$DISPLAYINFO.tar.gz" "libdisplay-info-$DISPLAYINFO/LICENSE" > "$licenses/libdisplay-info.txt"
+tar -xOf "$SOURCES/libva-$LIBVA.tar.gz" "libva-$LIBVA/COPYING" > "$licenses/libva.txt"
+install -m644 "$SOURCES/libplacebo-$LIBPLACEBO/LICENSE" "$licenses/libplacebo.txt"
 printf 'mpv %s (LGPL, -Dgpl=false)\nFFmpeg %s (LGPL)\ndav1d %s\nlibass %s\nlibplacebo %s\nnv-codec-headers %s\n' \
     "$MPV" "$FFMPEG" "$DAV1D" "$LIBASS" "$LIBPLACEBO" "$NVHEADERS" > "$BUNDLE/usr/share/doc/jellybridge/native-libraries.txt"
 

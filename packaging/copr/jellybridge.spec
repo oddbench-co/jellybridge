@@ -84,7 +84,7 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/co.oddbench.JellyBrid
 appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/co.oddbench.JellyBridge.metainfo.xml
 
 %files
-%license LICENSE
+%license LICENSE rust/app/assets/fonts/LICENSE-NotoSans.txt rust/app/assets/LICENSE-MaterialIcons.txt
 %doc README.md
 %{_docdir}/jellybridge/THIRD-PARTY-NOTICES.md
 %{_bindir}/jellybridge

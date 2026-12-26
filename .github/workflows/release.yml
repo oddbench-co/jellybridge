@@ -35,10 +35,13 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      published: ${{ steps.version.outputs.published }}
     steps:
       - uses: actions/checkout@v4
       - id: version
         name: Tag and packaging files match Cargo.toml
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' rust/app/Cargo.toml | head -1)"
           if [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
@@ -55,10 +58,17 @@ jobs:
             "$(grep -o '<release version="[^"]*"' packaging/linux/co.oddbench.JellyBridge.metainfo.xml | head -1 | cut -d'"' -f2)"
           [[ $failed == 0 ]]
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          # Publishing a locally signed release can create the tag itself.
+          # In that case there is no draft to build for this tag.
+          if [[ "$GITHUB_EVENT_NAME" == push ]] &&
+             draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" && [[ "$draft" == false ]]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
 
   linux:
     name: Linux packages
     needs: version
+    if: needs.version.outputs.published != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -73,8 +83,8 @@ jobs:
           key: linux-native-${{ hashFiles('scripts/linux/build-in-container.sh') }}
       - name: Build the portable bundle
         run: scripts/build-linux.sh
-      - name: Package .deb, .rpm, AppImage, tarball and Arch package
-        run: scripts/package-linux.sh deb rpm appimage tar arch
+      - name: Package .deb, .rpm, AppImage, Flatpak, tarball and Arch package
+        run: scripts/package-linux.sh deb rpm appimage flatpak tar arch
       - name: Vendor the crates (offline source for Fedora COPR and other distribution builds)
         run: scripts/vendor-crates.sh
       # The Snap Store package wraps the same bundle (snap/snapcraft.yaml).
@@ -93,6 +103,7 @@ jobs:
   windows:
     name: Windows installer
     needs: version
+    if: needs.version.outputs.published != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -115,7 +126,7 @@ jobs:
   macos:
     name: macOS ${{ matrix.arch }}
     needs: version
-    if: github.event_name == 'push' || inputs.macos
+    if: needs.version.outputs.published != 'true' && (github.event_name == 'push' || inputs.macos)
     strategy:
       fail-fast: false
       matrix:

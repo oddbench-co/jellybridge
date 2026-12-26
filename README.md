@@ -2,7 +2,7 @@
 
 <p align="center">
   A fast, native desktop client for <a href="https://jellyfin.org">Jellyfin</a>, with a built-in mpv player.<br>
-  Linux, Windows and macOS. Free software under GPL-3.0.<br>
+  Linux, Windows and macOS. Open source under <a href="LICENSE">GPL-3.0-or-later</a>.<br>
   <a href="https://jellybridge.oddbench.co">jellybridge.oddbench.co</a>
 </p>
 
@@ -23,8 +23,8 @@ never has to transcode.
   and HDR video from the original file, with hardware decoding where your GPU
   supports it. Your server's CPU stays idle and the picture is never
   re-encoded.
-- **Nothing extra to install.** The packages bring their own player and
-  codecs; you do not need to install mpv or FFmpeg.
+- **Built-in playback.** The portable packages include mpv and codecs.
+  The Arch source package uses the system's mpv.
 - **Familiar.** Pages, cards, menus and settings follow jellyfin-web, so
   everything is where you expect it.
 - **Private.** It talks only to your server. Your access token never reaches
@@ -69,34 +69,31 @@ administration; music and books can be browsed but have no dedicated player.
 
 ## Install
 
-Download the file for your system from the
-[Releases page](https://github.com/oddbench-co/jellybridge/releases). Every
-package includes everything playback needs.
+Use the [signed Linux repositories](docs/INSTALL-LINUX.md) for automatic
+updates through APT, DNF, Zypper, pacman or Flatpak. To install for your
+user with Flatpak, run
+
+```sh
+flatpak install --user --from https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/jellybridge.flatpakref
+```
+
+For a direct download, choose a file from the
+[Releases page](https://github.com/oddbench-co/jellybridge/releases).
+Version 0.1.0 is for x86-64 Linux. Windows and macOS builds are available
+from source.
 
 | System | File | How to install |
 | --- | --- | --- |
-| Any Linux with snap (Ubuntu and others) | Snap Store | `sudo snap install jellybridge` |
-| Arch, Manjaro, EndeavourOS (AUR) | `jellybridge` or `jellybridge-bin` | `yay -S jellybridge` builds against Arch's mpv; `jellybridge-bin` is the prebuilt bundle |
-| Fedora (COPR, system mpv) | `oddbench/jellybridge` | `sudo dnf copr enable oddbench/jellybridge && sudo dnf install jellybridge` (H.264/HEVC need RPM Fusion's ffmpeg) |
+| Linux with Flatpak | `JellyBridge-<version>-x86_64.flatpak` | `flatpak install --user ./JellyBridge-*.flatpak` |
 | Ubuntu 22.04+, Debian 12+, Linux Mint, Pop!_OS, elementary OS | `jellybridge_<version>_amd64.deb` | Open it with the Software app, or `sudo apt install ./jellybridge_*_amd64.deb` |
 | Fedora, openSUSE | `jellybridge-<version>-1.x86_64.rpm` | `sudo dnf install ./jellybridge-*.rpm` or `sudo zypper install ./jellybridge-*.rpm` |
 | Arch, Manjaro, EndeavourOS | `jellybridge-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U jellybridge-*.pkg.tar.zst` (uses Arch's own mpv) |
 | Any other Linux (glibc 2.35+) | `JellyBridge-<version>-x86_64.AppImage` | Make it executable and run it; AppImageUpdate keeps it current |
 | Linux, without root | `jellybridge-<version>-x86_64.tar.gz` | Unpack and run `./install.sh` (installs to `~/.local`) |
-| Windows 10 and 11 | `JellyBridge-<version>-setup.exe` | Run it. Installs for your user only, no administrator prompt |
-| Windows, no install | `JellyBridge-<version>-portable.zip` | Unpack anywhere and run `jellybridge.exe` |
-| macOS 14+ on Apple Silicon | `JellyBridge-<version>-macos-arm64.dmg` | Open it and drag JellyBridge to Applications |
-| macOS 15+ on Intel | `JellyBridge-<version>-macos-x86_64.dmg` | Open it and drag JellyBridge to Applications |
 
-Each package was installed and tested on the systems listed in
-[docs/rust-port/platform-matrix.md](docs/rust-port/platform-matrix.md):
-Ubuntu, Debian, Fedora, openSUSE, Mint, Pop!_OS, elementary, Manjaro,
-EndeavourOS, Windows 10 and Windows 11. The macOS builds are signed and
-notarized by Apple. JellyBridge needs a graphics driver with OpenGL 2.0 or
-newer, which every current driver provides.
-
-Until the first release is published, build the packages yourself (see
-[Building packages](#building-packages)).
+JellyBridge needs a graphics driver with OpenGL 2.0 or newer. See the
+[platform test matrix](docs/rust-port/platform-matrix.md) for previous test
+results and [Building packages](#building-packages) for other platforms.
 
 ## Getting started
 
@@ -185,7 +182,8 @@ nothing is installed on your machine:
 
 ```bash
 scripts/build-linux.sh      # portable bundle on an Ubuntu 22.04 base (glibc 2.35), with libmpv and codecs
-scripts/package-linux.sh    # .deb, .rpm, AppImage, tarball and Arch package (add "snap" for the snap) -> target/linux/dist/
+scripts/package-linux.sh    # .deb, .rpm, AppImage, Flatpak, tarball and Arch package -> target/linux/dist/
+scripts/package-linux.sh snap  # build the snap separately
 scripts/build-windows.sh    # setup.exe and portable zip -> target/windows/dist/
 scripts/package-macos.sh    # on a Mac: .app and .dmg for its CPU -> target/macos/dist/
 ```

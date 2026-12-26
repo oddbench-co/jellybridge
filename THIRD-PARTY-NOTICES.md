@@ -10,10 +10,10 @@ client and is not affiliated with or endorsed by the Jellyfin project.
 | Component | Licence | Source |
 | --- | --- | --- |
 | Noto Sans fonts (UI text, and the outlines of the logo wordmark) | SIL Open Font License 1.1 (`rust/app/assets/fonts/LICENSE-NotoSans.txt`) | https://github.com/notofonts/latin-greek-cyrillic |
-| Material icons (glyph outlines) | Apache License 2.0 | https://github.com/google/material-design-icons |
+| Material icons (glyph outlines) | Apache License 2.0 (`rust/app/assets/LICENSE-MaterialIcons.txt`) | https://github.com/google/material-design-icons |
 | Rust crates (see `Cargo.lock`) | Mostly MIT / Apache-2.0, as declared by each crate | https://crates.io |
 
-## Linux packages (.deb, .rpm, AppImage, tarball)
+## Linux packages with bundled playback (.deb, .rpm, AppImage, Flatpak, Snap, tarball and jellybridge-bin)
 
 Built from source by `scripts/build-linux.sh` (exact versions and URLs in
 `scripts/linux/build-in-container.sh`) and installed under
@@ -31,7 +31,7 @@ without GPL or non-free parts, so these libraries are LGPL.
 | libva, libva-drm | 2.24.1 | MIT | https://github.com/intel/libva |
 | nv-codec-headers | n13.0.19.0 | MIT | https://github.com/FFmpeg/nv-codec-headers |
 
-The Arch package uses the system's mpv instead and bundles none of these.
+The source-built Arch and COPR packages use the system's mpv.
 
 ## Windows installer and portable zip
 

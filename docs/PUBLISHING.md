@@ -1,10 +1,44 @@
 # Publishing to the Linux stores
 
-Where Linux users can install JellyBridge besides the files on the Releases
-page, how each channel is fed, and what has to exist before it works. The
-release itself is cut as in [RELEASING.md](RELEASING.md); everything here
-starts from a **published** GitHub release, because every channel downloads
-from it.
+See [Install JellyBridge on Linux](INSTALL-LINUX.md) for working installation
+commands and [Releasing JellyBridge](RELEASING.md) for the release process.
+
+## Signed Linux repositories
+
+The independent `linux-packages` branch contains the public key, client
+configuration and signed x86-64 repositories served by raw.githubusercontent.com.
+Only the maintainer's machine has the signing key. Keep it outside all
+checkouts. The GitHub Actions store jobs cannot update these repositories.
+
+Build from a clean checkout with `scripts/build-linux.sh` and
+`scripts/package-linux.sh`. Update a separate checkout of the package branch
+using the same key as the installation guide.
+
+- For APT, put the DEB in `apt/`, run `apt-ftparchive packages .` there and
+  write `Packages` and `Packages.gz`. Create `Release` with
+  `apt-ftparchive release .` in a temporary file outside that directory.
+  Clear-sign it as `InRelease` and add a detached armored `Release.gpg`.
+- Sign the RPM with `rpmsign --addsign` before copying it into `rpm/`.
+  Run `createrepo_c --update rpm`, sign `rpm/repodata/repomd.xml` with an
+  armored detached signature and put the public key beside it as `repomd.xml.key`.
+- In `arch/`, sign the package with a binary detached signature. Run
+  `repo-add --include-sigs -s -k "$fingerprint" jellybridge.db.tar.gz <package>`.
+  Replace the generated symlinks for the database, file list and signatures
+  with copies of their targets so raw GitHub URLs return the actual bytes.
+- For Flatpak, import the standalone bundle using
+  `flatpak build-import-bundle --gpg-sign="$fingerprint" flatpak <bundle>`,
+  then `flatpak build-update-repo --gpg-sign="$fingerprint" --generate-static-deltas flatpak`.
+  Keep the signed summary, refs, objects and deltas together.
+
+Verify signatures, test installs, then push the indexes and packages in one
+commit. Verify again from clean clients using the public URLs. Use the same
+signed RPM and pacman package for the GitHub release. Sign the checksum list
+after all release files are in place.
+
+## Other channels
+
+The following are packaging targets. Store publication depends on account
+access and review. A successful build alone does not establish a listing.
 
 | Channel | Users run | What they get | Fed by |
 | --- | --- | --- | --- |
@@ -179,12 +213,10 @@ So the manifest and the submission are yours to write. What it needs:
 
 - **Ubuntu PPA**: Launchpad builds need Debian source packages signed with a
   GPG key, vendored crates and a libmpv built inside the package (Ubuntu
-  22.04's libmpv is too old). The .deb, the snap and Flathub already cover
-  Ubuntu and Debian users; a PPA is worth it only if a dnf/apt-updated
-  package becomes a frequent request.
+  22.04's libmpv is too old). The project already provides a signed APT repository and a Flatpak remote.
 - **openSUSE (OBS)**: the COPR spec could be built on the Open Build
   Service with `libmpv2` in place of `mpv-libs`; openSUSE's mpv also needs
-  Packman for full codecs. Flathub and the release .rpm serve openSUSE now.
+  Packman for full codecs. The signed RPM repository works with Zypper.
 - **Nixpkgs, Debian, Fedora proper**: distribution maintainers package from
   the source tarball; the vendor tarball and `packaging/` give them what
   they need. Worth starting once the release cadence is steady.

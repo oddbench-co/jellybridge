@@ -1,7 +1,13 @@
 # Releasing JellyBridge
 
-Every package is built by GitHub Actions (`.github/workflows/release.yml`)
-when a version tag is pushed. The workflow puts them in a **draft** release,
+The first release, v0.1.0, was built and signed locally for Linux only.
+For a local release, publish the reviewed files with `gh release create`
+using the exact main commit as `--target`. The tag workflow skips the builds
+when the release is already public. The signed Linux repositories have a
+[separate publication step](PUBLISHING.md#signed-linux-repositories).
+
+For a full cross-platform release, GitHub Actions (`.github/workflows/release.yml`)
+builds the packages when a version tag is pushed. It puts them in a **draft** release,
 so nothing is public until you publish it.
 
 ## Cutting a release
@@ -39,7 +45,7 @@ files are attached to the run as artifacts; no tag or release is created.
 
 | Job | Runner | Files |
 | --- | --- | --- |
-| Linux | ubuntu-24.04, in Ubuntu 22.04 and Arch containers, plus snapcraft | `.deb`, `.rpm`, `.AppImage` (+ `.zsync`), `.tar.gz`, `.pkg.tar.zst`, `.snap`, `-vendor.tar.xz` (the crates, for offline distribution builds) |
+| Linux | ubuntu-24.04, in Ubuntu, Fedora and Arch containers, plus snapcraft | `.deb`, `.rpm`, `.AppImage` (+ `.zsync`), `.flatpak`, `.tar.gz`, `.pkg.tar.zst`, `.snap`, `-vendor.tar.xz` (the crates, for offline distribution builds) |
 | Windows | ubuntu-24.04, cross-built in a container | `-setup.exe`, `-portable.zip` |
 | macOS arm64 | macos-14 | `-macos-arm64.dmg` (runs on macOS 14 and newer) |
 | macOS x86_64 | macos-15-intel | `-macos-x86_64.dmg` (runs on macOS 15 and newer) |
