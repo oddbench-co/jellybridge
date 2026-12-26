@@ -137,6 +137,39 @@ pub struct Picture {
     height: i64,
     display_width: i64,
     display_height: i64,
+    shader_cache: Option<&'static str>,
+}
+
+fn version_pair(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.trim_start_matches(['n', 'v']).split(['.', '-']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn filter_path(path: &str) -> bool {
+    // The path passes through both mpv's option parser and lavfi. Decline
+    // the optimization if either could interpret it as filter syntax.
+    path.starts_with('/')
+        && path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c))
+}
+
+fn shader_cache(mpv: &Mpv) -> Option<&'static str> {
+    // Cache compiled shader programs across Vulkan reconfiguration. Older
+    // libplacebo builds omit the lavfi option altogether. Unknown versions
+    // and unwritable cache directories must still allow conversion.
+    let ffmpeg = version_pair(&mpv.get_string("ffmpeg-version").ok()?)?;
+    let placebo = version_pair(&mpv.get_string("libplacebo-version").ok()?)?;
+    if ffmpeg < (8, 1) || placebo < (7, 351) {
+        return None;
+    }
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = super::session::cache_subdirectory("shaders").ok()?;
+        let path = path.to_str()?;
+        filter_path(path).then(|| format!(":shader_cache={path}/"))
+    })
+    .as_deref()
 }
 
 impl Picture {
@@ -152,13 +185,17 @@ impl Picture {
             height: mpv.get_i64("video-params/h").ok()?,
             display_width: mpv.get_i64("video-params/dw").ok()?,
             display_height: mpv.get_i64("video-params/dh").ok()?,
+            shader_cache: None,
         };
         picture.base_scale()?;
         #[cfg(target_os = "linux")]
         if super::vulkan::prefer_native_size() {
             return None;
         }
-        Some(picture)
+        Some(Self {
+            shader_cache: shader_cache(mpv),
+            ..picture
+        })
     }
 
     fn base_scale(self) -> Option<f64> {
@@ -188,7 +225,12 @@ impl Picture {
         }
         let x = f64::from(width) / self.display_width as f64;
         let y = f64::from(height) / self.display_height as f64;
-        let required = if letterbox { x.min(y) } else { x.max(y) };
+        // mpv can expand either display dimension for non-square pixels.
+        // Cover the displayed rectangle along both stored sample axes.
+        let display_scale = if letterbox { x.min(y) } else { x.max(y) };
+        let required = display_scale
+            * (self.display_width as f64 / self.width as f64)
+                .max(self.display_height as f64 / self.height as f64);
         if required >= 1. {
             return None;
         }
@@ -336,7 +378,11 @@ impl Route {
         matches!(self, Self::ReshapeCopy | Self::ReshapeSoftware)
     }
 
-    pub fn filter(output: Output, conversion: Option<ConversionSize>) -> String {
+    pub fn filter(
+        output: Output,
+        picture: Option<Picture>,
+        conversion: Option<ConversionSize>,
+    ) -> String {
         let color = match output {
             Output::Sdr | Output::Limited => {
                 "colorspace=bt709:color_primaries=bt709:color_trc=bt709"
@@ -348,28 +394,45 @@ impl Route {
         } else {
             "yuv420p10le"
         };
-        // Scale during conversion after decoding the full source. Keep
-        // original aspect and never enlarge a smaller input on reconfig.
-        let size = if let Some(ConversionSize { width, height }) = conversion
+        // A live vf replacement frees libplacebo's queued lookahead.
+        // Keep the lavfi stage identical across resizes. mpv drains it
+        // before reconfiguring for a change of input sample aspect. Use
+        // the upstream display width to convey the requested scale, then
+        // restore the source DAR before any frame reaches the renderer.
+        let (input, size, restore) = if let Some(picture) = picture
             && output != Output::Hdr10
         {
-            format!(
-                ":w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2"
+            let width = conversion.map_or(picture.width, |size| size.width);
+            (
+                format!("format=dw={width}:dh={},", picture.height),
+                format!(
+                    "{}:w='min(iw,round(iw*sar))':h=ih:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                    picture.shader_cache.unwrap_or_default()
+                ),
+                format!(
+                    ",setdar=dar={}/{}:max=65535",
+                    picture.display_width, picture.display_height
+                ),
             )
         } else {
-            String::new()
+            (String::new(), String::new(), String::new())
         };
         // mpv passes zero-duration AVFrames. buffersrc then closes at
         // the last PTS, which libplacebo treats as an exclusive bound.
         // Advance the coincident EOF by one timebase tick (1 us), leaving
         // normal frame timestamps and variable frame rates intact.
         format!(
-            "lavfi=[sidedata=mode=select:type=DOVI_METADATA,setpts='PTS+eq(PTS,PREV_INPTS)',libplacebo=apply_dolbyvision=1:format={format}:range=tv:{color}{size}]"
+            "{input}lavfi=[sidedata=mode=select:type=DOVI_METADATA,setpts='PTS+eq(PTS,PREV_INPTS)',libplacebo=apply_dolbyvision=1:format={format}:range=tv:{color}{size}{restore}]"
         )
     }
 
     /// Scoped to one playlist entry. No colour or hardware override survives.
-    pub fn options(self, output: Output, conversion: Option<ConversionSize>) -> String {
+    pub fn options(
+        self,
+        output: Output,
+        picture: Option<Picture>,
+        conversion: Option<ConversionSize>,
+    ) -> String {
         let mut options = String::from("pause=yes");
         if output == Output::Hdr10 {
             options.push_str(",target-prim=bt.2020,target-trc=pq");
@@ -381,7 +444,7 @@ impl Route {
                 } else {
                     "no"
                 };
-                let filter = Self::filter(output, conversion);
+                let filter = Self::filter(output, picture, conversion);
                 options.push_str(&format!(",hwdec={hwdec},vf=[{filter}]"));
             }
             Self::ProbeSoftware => options.push_str(",hwdec=no"),
@@ -597,12 +660,24 @@ mod tests {
     }
 
     #[test]
+    fn optional_shader_cache_needs_recognized_versions_and_literal_paths() {
+        assert_eq!(version_pair("v7.387.0"), Some((7, 387)));
+        assert_eq!(version_pair("n8.1.3"), Some((8, 1)));
+        assert_eq!(version_pair("git-master"), None);
+        assert!(filter_path("/home/example/.cache/jellybridge/shaders"));
+        for path in ["relative", "/tmp/bad:opts", "/tmp/bad],vf=", "/tmp/quote'"] {
+            assert!(!filter_path(path));
+        }
+    }
+
+    #[test]
     fn conversion_size_depends_on_the_displayed_picture() {
         let uhd = Picture {
             width: 3840,
             height: 2160,
             display_width: 3840,
             display_height: 2160,
+            shader_cache: None,
         };
         let size = |width, height| Some(ConversionSize { width, height });
         let small = size(2080, 1170);
@@ -626,11 +701,23 @@ mod tests {
             size(2144, 1206)
         );
         assert_eq!(anamorphic.conversion((1536, 1200), true, None), small);
+        let expanded = Picture {
+            display_height: 2880,
+            ..uhd
+        };
+        for picture in [anamorphic, expanded] {
+            assert_eq!(
+                picture.conversion((1600, 1200), true, None),
+                size(2144, 1206)
+            );
+            assert_eq!(picture.conversion((3840, 2160), true, small), None);
+        }
         let hd = Picture {
             width: 1920,
             height: 1080,
             display_width: 1920,
             display_height: 1080,
+            shader_cache: None,
         };
         assert_eq!(hd.conversion((256, 128), true, None), None);
     }
@@ -770,23 +857,40 @@ mod tests {
     #[test]
     fn only_a_smaller_viewport_limits_the_converted_sdr_frame() {
         for route in [Route::ReshapeCopy, Route::ReshapeSoftware] {
-            let small = route.options(Output::Sdr, SMALL);
-            assert!(small.contains("min(iw,2048)") && small.contains("min(ih,1152)"));
+            let picture = Some(Picture {
+                width: 3840,
+                height: 2160,
+                display_width: 2880,
+                display_height: 2160,
+                shader_cache: Some(":shader_cache=/tmp/shaders/"),
+            });
+            let small = route.options(Output::Sdr, picture, SMALL);
+            let native = route.options(Output::Sdr, picture, None);
+            assert!(small.contains("format=dw=2048:dh=2160"));
+            assert!(small.contains(":shader_cache=/tmp/shaders/:w="));
+            assert!(small.contains("min(iw,round(iw*sar))"));
+            assert!(small.contains("setdar=dar=2880/2160"));
+            assert!(native.contains("format=dw=3840:dh=2160"));
+            // mpv can drain and retain only an identical lavfi stage.
+            assert_eq!(
+                small.split_once(",lavfi=").unwrap().1,
+                native.split_once(",lavfi=").unwrap().1
+            );
             assert!(small.contains("force_original_aspect_ratio=decrease"));
-            assert!(!route.options(Output::Sdr, None).contains(":w="));
-            assert!(!route.options(Output::Hdr10, SMALL).contains(":w="));
+            assert!(!route.options(Output::Sdr, None, None).contains(":w="));
+            assert!(!route.options(Output::Hdr10, picture, SMALL).contains(":w="));
         }
-        assert_eq!(Route::Direct.options(Output::Sdr, SMALL), "pause=yes");
+        assert_eq!(Route::Direct.options(Output::Sdr, None, SMALL), "pause=yes");
     }
 
     #[test]
     fn matching_output_is_required_and_only_pq_drawables_get_pq() {
         let mut frame = mapped();
         assert_eq!(Output::default(), Output::Sdr);
-        let sdr = Route::ReshapeSoftware.options(Output::default(), SMALL);
+        let sdr = Route::ReshapeSoftware.options(Output::default(), None, SMALL);
         assert!(sdr.contains("apply_dolbyvision=1") && sdr.contains("color_trc=bt709"));
         assert!(!sdr.contains("target-trc=pq"));
-        let hdr = Route::ReshapeCopy.options(Output::Hdr10, SMALL);
+        let hdr = Route::ReshapeCopy.options(Output::Hdr10, None, SMALL);
         assert!(hdr.contains("target-trc=pq") && hdr.contains("color_trc=smpte2084"));
         assert_eq!(
             Route::ReshapeCopy.verify(P5, &frame, Output::Hdr10, false),
@@ -808,7 +912,7 @@ mod tests {
             );
             assert!(
                 !Route::first(Source::Hdr)
-                    .options(output, None)
+                    .options(output, None, None)
                     .contains("vf=")
             );
         }
@@ -817,7 +921,7 @@ mod tests {
             Err(Failure::LocalColor(Source::Hdr))
         );
         assert_eq!(
-            Route::first(Source::Auto).options(Output::Sdr, None),
+            Route::first(Source::Auto).options(Output::Sdr, None, None),
             "pause=yes"
         );
     }

@@ -37,15 +37,43 @@ unsafe extern "C" {
     fn eglCreateContext(d: Handle, config: Handle, share: Handle, attrs: *const i32) -> Handle;
     fn eglMakeCurrent(d: Handle, draw: Handle, read: Handle, ctx: Handle) -> u32;
     fn eglGetProcAddress(name: *const c_char) -> *const c_void;
+    fn eglSwapBuffers(d: Handle, surface: Handle) -> u32;
+    fn eglGetError() -> u32;
     fn eglTerminate(d: Handle) -> u32;
 }
 
-fn offscreen(resize: Option<&str>) -> (Handle, glow::Context) {
+fn swap(d: Handle, surface: Handle) {
+    // Successful readback does not imply the display is still initialized.
+    // SAFETY: this is the current EGL display and its pbuffer on this thread.
+    unsafe {
+        assert_ne!(
+            eglSwapBuffers(d, surface),
+            0,
+            "eglSwapBuffers failed: {:#x}",
+            eglGetError()
+        );
+    }
+}
+
+fn offscreen(resize: Option<&str>) -> (Handle, Handle, glow::Context) {
     // SAFETY: EGL 1.5, sentinel-terminated lists, no shared context. The caller
     // keeps the context current on this thread until after RenderHost teardown.
     unsafe {
-        let d = eglGetPlatformDisplay(0x31DD, null_mut(), null()); // SURFACELESS_MESA
-        assert!(!d.is_null(), "no surfaceless EGL display");
+        let nvidia = std::env::var_os("FIXTURE_NVIDIA").is_some();
+        let d = if nvidia {
+            let query = eglGetProcAddress(c"eglQueryDevicesEXT".as_ptr());
+            assert!(!query.is_null());
+            let get: unsafe extern "C" fn(i32, *mut Handle, *mut i32) -> u32 =
+                std::mem::transmute(query);
+            let mut device = null_mut();
+            let mut count = 0;
+            assert_eq!(get(1, &mut device, &mut count), 1);
+            assert_eq!(count, 1);
+            eglGetPlatformDisplay(0x313F, device, null()) // DEVICE_EXT
+        } else {
+            eglGetPlatformDisplay(0x31DD, null_mut(), null()) // SURFACELESS_MESA
+        };
+        assert!(!d.is_null(), "no offscreen EGL display");
         assert_ne!(eglInitialize(d, null_mut(), null_mut()), 0);
         assert_ne!(eglBindAPI(0x30A2), 0); // OPENGL_API
         let config_attrs = [
@@ -63,6 +91,7 @@ fn offscreen(resize: Option<&str>) -> (Handle, glow::Context) {
         assert_eq!(n, 1);
         let dims = [0x3057, SIZE.width, 0x3056, SIZE.height, 0x3038];
         let dims = match resize {
+            Some("live") => [0x3057, 2304, 0x3056, 1296, 0x3038],
             Some("settled") => [0x3057, 2050, 0x3056, 1154, 0x3038],
             Some(_) => [0x3057, 1921, 0x3056, 1080, 0x3038],
             None => dims,
@@ -81,9 +110,9 @@ fn offscreen(resize: Option<&str>) -> (Handle, glow::Context) {
         ]
         .map(|channel| gl.get_parameter_i32(channel));
         println!("Offscreen GL: {renderer} RGBA {bits:?}");
-        assert!(renderer.contains("llvmpipe"));
+        assert!(renderer.contains(if nvidia { "NVIDIA" } else { "llvmpipe" }));
         assert_eq!(bits, [8; 4]);
-        (d, gl)
+        (d, surface, gl)
     }
 }
 
@@ -124,8 +153,19 @@ fn playback_colours() {
     let resize = std::env::var("FIXTURE_RESIZE").ok();
     let numbered = std::env::var_os("FIXTURE_NUMBERED").is_some();
     let to_end = numbered || std::env::var_os("FIXTURE_EOF").is_some();
-    let (d, gl) = offscreen(resize.as_deref());
+    let (d, surface, gl) = offscreen(resize.as_deref());
+    swap(d, surface);
     render::note_gl_vendor(&gl);
+    if std::env::var_os("FIXTURE_NVIDIA").is_some() {
+        // Exercise the same cross-thread lifecycle as the player, with a
+        // successful control swap before creating the Vulkan instance.
+        assert!(
+            std::thread::spawn(crate::services::vulkan::prefer_native_size)
+                .join()
+                .unwrap()
+        );
+        swap(d, surface);
+    }
     let (events, rx) = mpsc::channel();
     let (slot, worker) = create_player(move |event| events.send(event).unwrap()).unwrap();
     let (ready, render_ready) = tokio::sync::watch::channel(false);
@@ -166,11 +206,15 @@ fn playback_colours() {
         Arc::new(|| {}),
         ready,
     );
+    let next = std::env::var("FIXTURE_NEXT").ok();
     let mut results = Vec::new();
     for id in std::env::var("FIXTURE_ITEMS").unwrap().split(',') {
         let previous = slot.visible_entry();
         state.message.clear();
-        playback::play_item_by_id(&context, id.to_owned());
+        if next.is_none() || id == "dv" {
+            playback::play_item_by_id(&context, id.to_owned());
+        }
+        let mut queued = false;
         let start = Instant::now();
         let mut loads = 0;
         let mut frames = Vec::new();
@@ -206,6 +250,51 @@ fn playback_colours() {
             }
             // Production may replace the item immediately on Ended. An
             // extra draw here could conceal a queued final picture.
+            if let Some(mode) = &next
+                && id == "dv"
+            {
+                if !queued && slot.drain_request() != 0 {
+                    queued = true;
+                    let mut shared = context.state.lock().unwrap();
+                    let now = shared.now_playing.as_mut().unwrap();
+                    let mut item = now.item.clone();
+                    item.id = "sdr".into();
+                    now.next = Some(item);
+                    now.behaviour.autoplay = mode != "manual";
+                    now.up_next_dismissed = false;
+                    drop(shared);
+                    if mode != "natural" {
+                        assert!(state.player.can_advance(context.current_generation()));
+                        playback::play_adjacent(&context, true);
+                        assert!(!state.player.can_advance(context.current_generation()));
+                    }
+                }
+                if ended {
+                    assert!(queued, "did not observe the pending end");
+                    let action = crate::ui::player::take_completion(
+                        &mut state.player,
+                        context.current_generation(),
+                        &[],
+                        || {
+                            context
+                                .state
+                                .lock()
+                                .unwrap()
+                                .now_playing
+                                .as_ref()
+                                .unwrap()
+                                .autoplays()
+                        },
+                    );
+                    if mode == "natural" {
+                        assert_eq!(action, Some(crate::ui::app::UiAction::PlayNext));
+                        playback::play_adjacent(&context, true);
+                    } else {
+                        assert_eq!(action, None, "stale EOF while requesting Next");
+                    }
+                    assert_eq!(context.current_generation(), 2);
+                }
+            }
             if ended || error.is_some() {
                 finished = ended;
                 break;
@@ -213,7 +302,7 @@ fn playback_colours() {
             let before = render::VIDEO_FRAMES.load(Ordering::Relaxed);
             if let Some(plan) = &resize {
                 let ms = start_draw.map_or(0, |t| t.elapsed().as_millis());
-                let step: &[u128] = if plan == "settled" {
+                let step: &[u128] = if plan != "rapid" {
                     &[900, 2500]
                 } else {
                     &[650, 900, 1150, 1400, 1650, 1900]
@@ -222,7 +311,10 @@ fn playback_colours() {
                     swaps += 1;
                 }
                 let change = (swaps % 2) as i32;
-                if plan == "settled" {
+                if plan == "live" {
+                    view.width = 2050 + 254 * change;
+                    view.height = 1154 + 142 * change;
+                } else if plan == "settled" {
                     view.width = 2048 + 2 * change;
                     view.height = 1152 + 2 * change;
                 } else {
@@ -249,6 +341,7 @@ fn playback_colours() {
                     stamps.push((elapsed.as_millis(), stamp, swaps));
                 }
             }
+            swap(d, surface);
             if !to_end && frames.len() >= 5 {
                 finished = false;
                 break;
@@ -278,5 +371,6 @@ fn playback_colours() {
         eglMakeCurrent(d, null_mut(), null_mut(), null_mut());
         eglTerminate(d);
     }
+    crate::services::vulkan::after_window_closed();
     std::fs::write("results.json", serde_json::to_vec(&results).unwrap()).unwrap();
 }

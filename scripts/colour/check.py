@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from urllib.parse import urlsplit, parse_qs
 
 sys.dont_write_bytecode = True
@@ -112,6 +113,10 @@ class Origin(BaseHTTPRequestHandler):
                 return self.reply(json.dumps(dict(Id=item, Type="Movie", Name=item,
                                                   MediaStreams=[stream])).encode())
             if path.path == f"/Items/{item}/PlaybackInfo":
+                if item == "sdr" and getattr(self.server, "delay_next", False):
+                    # Hold the replacement in PlaybackInfo while the previous
+                    # end ticket is presented and the worker emits Ended.
+                    time.sleep(0.28)
                 self.server.current = item
                 self.server.hits[item, "info"] += 1
                 if fault == "negotiate503" and item == "fallback" and self.server.hits[item, "info"] == 2:
@@ -204,7 +209,26 @@ def resize_stats(path, done, stats):
             pass  # the test process exited
 
 
-def check_resize_stats(stats):
+def check_resize_stats(stats, env):
+    sizes = []
+    for frame in stats["video-out-params"]:
+        if frame.get("colormatrix") == "bt.709":
+            size = (frame["w"], frame["h"])
+            if not sizes or sizes[-1] != size:
+                sizes.append(size)
+    print("Converted sizes", sizes)
+    native = [(3840, 2160)]
+    scaled = [(2080, 1170)]
+    if env["FIXTURE_RESIZE"] == "live":
+        scaled += [(2304, 1296), (2080, 1170)]
+    if "FIXTURE_NVIDIA" in env:
+        expected = [native]
+    elif "VK_DRIVER_FILES" in env:
+        expected = [scaled]
+    else:
+        expected = [native, scaled]
+    if sizes not in expected:
+        raise SystemExit(f"Unexpected conversion sizes {sizes}, expected one of {expected}")
     sync = [abs(v) * 1000 for v in stats["avsync"]]
     if "null" not in stats["current-ao"] or len(sync) < 24:
         raise SystemExit("Missing audio timing samples")
@@ -221,6 +245,7 @@ def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
     env = env.copy()
     with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server:
         server.fault = fault
+        server.delay_next = "FIXTURE_NEXT" in env
         server.hits, server.unexpected = Counter(), []
         server.fixtures = {item: (work / f"{kind}.mkv").read_bytes() for item, kind in items.items()}
         if "fallback" in items:
@@ -239,7 +264,7 @@ def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
                 env["JELLYBRIDGE_MPV_OPTIONS"] += ",input-ipc-server=stats.sock"
                 (work / "stats.sock").unlink(missing_ok=True)
                 done = threading.Event()
-                stats = {k: [] for k in ("current-ao", "avsync", "frame-drop-count", "decoder-frame-drop-count")}
+                stats = {k: [] for k in ("current-ao", "avsync", "frame-drop-count", "decoder-frame-drop-count", "video-out-params")}
                 monitor = threading.Thread(target=resize_stats, args=(work / "stats.sock", done, stats), daemon=True)
                 monitor.start()
             probe = subprocess.run([binary, "--exact", "probe::playback_colours", "--nocapture"],
@@ -256,7 +281,7 @@ def play(work, binary, env, items, hwdec, *, fault=None, segments=None):
                 monitor.join(timeout=2)
             server.shutdown()
     if monitor:
-        check_resize_stats(stats)
+        check_resize_stats(stats, env)
     if server.unexpected:
         raise SystemExit(f"Unexpected requests: {server.unexpected}")
     return json.loads((work / "results.json").read_text()), server.hits
@@ -509,14 +534,20 @@ def main():
     modes.add_argument("--failures", action="store_true", help="inject local and server fallback failures")
     modes.add_argument("--switch", action="store_true", help="play same-size HDR10 and SDR in both orders to EOF")
     modes.add_argument("--presentation", action="store_true", help="check 96 numbered frames with full, absent and short audio through EOF")
+    modes.add_argument("--next", action="store_true", help="advance during the pending final swap with slow PlaybackInfo")
     modes.add_argument("--resize", action="store_true", help="oscillate a full-size viewport during numbered 4K playback")
     parser.add_argument("--lib-dir", type=Path, help="directory with the libmpv.so.2 to test")
     parser.add_argument("--hwdec", choices=("no", "auto-copy"), default="no")
+    device = parser.add_mutually_exclusive_group()
+    device.add_argument("--nvidia", action="store_true", help="use NVIDIA EGL device and Vulkan for --resize")
+    device.add_argument("--integrated-icd", type=Path, help="test --resize on an explicit integrated Vulkan ICD")
     args = parser.parse_args()
+    if (args.nvidia or args.integrated_icd) and not args.resize:
+        parser.error("device options require --resize")
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
         work = Path(directory)
-        numbered = args.presentation or args.resize
+        numbered = args.presentation or args.resize or args.next
         signals.generate(work, numbered=numbered, resize=args.resize)
         vendor = work / "mesa.json"
         vendor.write_text(json.dumps({"file_format_version": "1.0.0",
@@ -525,6 +556,14 @@ def main():
                    XDG_CONFIG_HOME=work / "config", XDG_CACHE_HOME=work / "cache",
                    __EGL_VENDOR_LIBRARY_FILENAMES=vendor,
                    LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe")
+        if args.nvidia:
+            env.pop("LIBGL_ALWAYS_SOFTWARE")
+            env.pop("GALLIUM_DRIVER")
+            env.update(FIXTURE_NVIDIA="1",
+                       __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
+                       VK_DRIVER_FILES="/usr/share/vulkan/icd.d/nvidia_icd.json")
+        elif args.integrated_icd:
+            env["VK_DRIVER_FILES"] = str(args.integrated_icd.resolve(strict=True))
         if args.lib_dir:
             lib_dir = args.lib_dir.resolve(strict=True)
             if not (lib_dir / "libmpv.so.2").is_file():
@@ -542,8 +581,13 @@ def main():
         elif numbered:
             env["FIXTURE_NUMBERED"] = "1"
             binary = build(work)
-            if args.resize:
-                for plan, count in (("rapid", 7), ("settled", 3)):
+            if args.next:
+                for mode in ("manual", "manual-with-autoplay", "natural"):
+                    print("Delayed Next", mode)
+                    env["FIXTURE_NEXT"] = mode
+                    verify_sequence(work, binary, env, args.hwdec, {"dv": "dv", "sdr": "sdr"}, numbered=True)
+            elif args.resize:
+                for plan, count in (("rapid", 7), ("settled", 3), ("live", 3)):
                     env["FIXTURE_RESIZE"] = plan
                     verify_sequence(work, binary, env, args.hwdec, {"dv": "dv"},
                                     numbered=True, viewport_count=count)

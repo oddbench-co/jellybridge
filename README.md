@@ -146,7 +146,10 @@ scale the result to cover the displayed picture before transfer back to
 the CPU. Small windows share a working size with headroom around 1080p.
 Larger windows use proportionally larger pictures up to native resolution.
 The player waits for 350 ms of stable sizing and reuses a slightly larger
-surface on small reductions. HDR output and discrete Linux Vulkan devices
+surface on small reductions. It drains queued pictures before resizing.
+On supported FFmpeg and libplacebo builds, the player caches compiled shaders
+under the JellyBridge cache directory to reduce delays during resizing.
+HDR output and discrete Linux Vulkan devices
 retain native resolution throughout. Device type is a sizing hint. Actual
 throughput depends on the adapter, driver and output size.
 

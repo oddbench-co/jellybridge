@@ -363,15 +363,19 @@ fn config_directory() -> Result<PathBuf, SessionError> {
 }
 
 pub fn cache_directory() -> Result<PathBuf, SessionError> {
+    cache_subdirectory("images")
+}
+
+pub(super) fn cache_subdirectory(name: &str) -> Result<PathBuf, SessionError> {
     let directory = if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
-        PathBuf::from(path).join("jellybridge/images")
+        PathBuf::from(path).join("jellybridge").join(name)
     } else if cfg!(windows) {
         // %LOCALAPPDATA%: a cache must not roam.
         let local = std::env::var_os("LOCALAPPDATA").ok_or(SessionError::MissingConfigDirectory)?;
-        PathBuf::from(local).join("JellyBridge").join("images")
+        PathBuf::from(local).join("JellyBridge").join(name)
     } else {
         let home = std::env::var_os("HOME").ok_or(SessionError::MissingConfigDirectory)?;
-        PathBuf::from(home).join(".cache/jellybridge/images")
+        PathBuf::from(home).join(".cache/jellybridge").join(name)
     };
     secure_directory(&directory)?;
     Ok(directory)

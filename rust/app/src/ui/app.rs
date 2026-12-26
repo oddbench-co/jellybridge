@@ -529,7 +529,11 @@ impl JellyBridgeApp {
                     persist_track_preference_async(context, key, None, Some(track));
                 }
             }
-            UiAction::PlayNext => features::playback::play_adjacent(context, true),
+            UiAction::PlayNext => {
+                if self.state.player.can_advance(context.current_generation()) {
+                    features::playback::play_adjacent(context, true);
+                }
+            }
             UiAction::PlayPrevious(position) => {
                 features::playback::play_previous(context, position)
             }
@@ -644,6 +648,23 @@ impl eframe::App for JellyBridgeApp {
 
         for art in self.state.images.take_wanted() {
             images::fetch(&self.context, art);
+        }
+        if self.state.screen == Screen::Player
+            && let Some(action) = player::take_completion(
+                &mut self.state.player,
+                self.context.current_generation(),
+                &actions,
+                || {
+                    self.context.state.lock().is_ok_and(|state| {
+                        state
+                            .now_playing
+                            .as_ref()
+                            .is_some_and(features::now_playing::NowPlaying::autoplays)
+                    })
+                },
+            )
+        {
+            actions.push(action);
         }
         if !actions.is_empty() {
             for action in actions {

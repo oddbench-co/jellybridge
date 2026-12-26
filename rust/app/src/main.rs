@@ -161,16 +161,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let player_tracks = Arc::new(Mutex::new(PlayerTrackState::default()));
     let state = Arc::new(Mutex::new(app_state));
     let reporter = Arc::new(Mutex::new(PlaybackReporter::default()));
-    let event_playback = playback.clone();
     let event_tracks = player_tracks.clone();
     let event_runtime = runtime.handle().clone();
     let event_ui = ui_handle.clone();
     let event_state = state.clone();
     let event_reporter = reporter.clone();
     let refresh = Arc::new(tokio::sync::Notify::new());
-    let event_refresh = refresh.clone();
     let (render_client_slot, player_worker) = create_player(move |event| {
-        let ended = matches!(event, PlayerEvent::Ended);
         // Turn mpv's position and pause events into Jellyfin reports. The
         // reporter throttles them, so this only issues a request when the
         // server actually needs one.
@@ -201,13 +198,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => None,
         };
-        let autoplay = ended
-            && event_state.lock().is_ok_and(|state| {
-                state
-                    .now_playing
-                    .as_ref()
-                    .is_some_and(features::now_playing::NowPlaying::autoplays)
-            });
         let tracks = event_tracks.clone();
         event_ui.update(move |ui_state| {
             ui::player::apply_player_event(ui_state, event, &tracks);
@@ -218,33 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ui_state.deferred.push(UiAction::SeekAbsolute(target));
                 }
             }
-            // At the natural end, roll into the next episode or, like
-            // Jellyfin, return to where playback started.
-            if ended && ui_state.screen == ui::Screen::Player {
-                ui_state.deferred.push(if autoplay {
-                    UiAction::PlayNext
-                } else if ui_state.player.repeat == ui::player::RepeatMode::All {
-                    UiAction::ReplayCurrent
-                } else {
-                    UiAction::LeavePlayer
-                });
-            }
         });
-        if ended {
-            // Commit the final position before the proxy goes away; Jellyfin
-            // decides from this whether the item counts as watched.
-            features::playback::finish_report(
-                &event_reporter,
-                &event_state,
-                &event_runtime,
-                &event_refresh,
-            );
-            if let Ok(mut slot) = event_playback.lock()
-                && let Some(remote) = slot.take()
-            {
-                event_runtime.spawn(remote.shutdown());
-            }
-        }
     })?;
     tracing::debug!(
         ms = process_start.elapsed().as_secs_f64() * 1000.0,
@@ -347,6 +311,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )))
         }),
     );
+    #[cfg(target_os = "linux")]
+    services::vulkan::after_window_closed();
     if let Err(error) = window {
         // Launched from a menu there is no terminal to read stderr in (and a
         // Windows release build has no console at all), so say it in a dialog.

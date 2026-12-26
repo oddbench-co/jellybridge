@@ -14,4 +14,4 @@ pub mod proxy;
 pub mod render;
 pub mod session;
 #[cfg(target_os = "linux")]
-mod vulkan;
+pub(crate) mod vulkan;

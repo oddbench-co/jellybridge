@@ -286,6 +286,19 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
         state.queue = None;
     }
     let generation = context.next_generation();
+    // Retire only the session being replaced. A late EOF or a slow task
+    // must never take the proxy or reporter of a subsequent item.
+    finish_report(
+        &context.reporter,
+        &context.state,
+        &context.runtime,
+        &context.refresh,
+    );
+    let old = context
+        .playback
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
     match origin {
         Origin::Player => ui::player::present_player_loading(context),
         Origin::Card | Origin::Queue => ui::player::present_playback_started(
@@ -306,9 +319,11 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
         // Settings are read here, off the UI thread, because the store does
         // blocking file I/O.
         let settings = ctx.settings_store.load().unwrap_or_default();
-        let old = ctx.playback.lock().ok().and_then(|mut slot| slot.take());
         if let Some(old) = old {
             old.shutdown().await;
+        }
+        if !ctx.is_current(generation) {
+            return;
         }
         let prepared = prepare_playback(config.clone()).await;
         if !ctx.is_current(generation) {
@@ -318,7 +333,13 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
             // The overlay was raised before this task started and nothing else
             // lowers it, so abandoning the playback silently left the detail
             // screen on "Loading…" for the rest of the session.
-            ui::player::present_playback_failed(&ctx, String::new());
+            if origin == Origin::Detail {
+                ctx.ui.update(|state| {
+                    if state.screen == ui::Screen::Detail {
+                        state.busy = false;
+                    }
+                });
+            }
             return;
         }
         match prepared {
@@ -352,7 +373,6 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                     initial_duration,
                 );
                 wait_for_render_context(&ctx).await;
-                finish_report(&ctx.reporter, &ctx.state, &ctx.runtime, &ctx.refresh);
                 loop {
                     if !ctx.is_current(generation) {
                         prepared.shutdown().await;
@@ -360,6 +380,7 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                     }
                     let (checked, result) = tokio::sync::oneshot::channel();
                     let command = PlayerCommand::Load {
+                        generation,
                         uri: prepared.local_url.clone(),
                         source: prepared.source,
                         health: prepared.health(),
@@ -424,13 +445,19 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                     play_session_id: prepared.play_session_id.clone(),
                     transcoding: prepared.source == Source::ServerSdr,
                 };
-                if let Ok(mut slot) = ctx.playback.lock() {
+                if let Ok(mut slot) = ctx.playback.lock()
+                    && ctx.is_current(generation)
+                {
                     *slot = Some(prepared);
+                } else {
+                    prepared.shutdown().await;
+                    return;
                 }
                 let start = ctx
                     .reporter
                     .lock()
                     .ok()
+                    .filter(|_| ctx.is_current(generation))
                     .map(|mut reporter| reporter.begin(target, initial_position));
                 if let Some(start) = start {
                     send_start_report(&ctx.state, &ctx.runtime, start);

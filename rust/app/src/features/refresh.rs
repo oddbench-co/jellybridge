@@ -37,7 +37,15 @@ pub enum RefreshTarget {
 /// What to re-read, or `None` when a refresh would get in the way: signed
 /// out, something playing, or a load or toggle still in flight.
 pub fn refresh_target(state: &AppState, playing: bool, loading: bool) -> Option<RefreshTarget> {
-    if state.api.is_none() || playing || loading || state.detail.has_pending_mutations() {
+    // Between episodes the old reporter is finished before the new one
+    // starts. A refresh triggered by that stop must not claim the new
+    // playback generation while PlaybackInfo is still in flight.
+    if state.api.is_none()
+        || playing
+        || state.now_playing.is_some()
+        || loading
+        || state.detail.has_pending_mutations()
+    {
         return None;
     }
     let detail = state.detail.snapshot();
@@ -260,6 +268,13 @@ mod tests {
         let state = signed_in();
         assert!(refresh_target(&state, true, false).is_none());
         assert!(refresh_target(&state, false, true).is_none());
+        let mut state = signed_in();
+        show_detail(&mut state, "episode");
+        assert!(target(&state).is_some());
+        state.now_playing = Some(crate::features::now_playing::NowPlaying::new(
+            DetailItemData::fixture("episode", DetailKind::Episode),
+        ));
+        assert!(target(&state).is_none());
     }
 
     #[test]

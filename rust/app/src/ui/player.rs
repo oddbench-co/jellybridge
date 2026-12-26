@@ -88,6 +88,10 @@ pub struct UpNext {
 
 /// What the player screen shows, plus the chrome's own state.
 pub struct PlayerVm {
+    /// Loaded and Ended arrive in order from one mpv worker. Associate
+    /// completion with that load even while its replacement is preparing.
+    loaded_generation: Option<u64>,
+    completion: Option<u64>,
     pub status: String,
     pub transcoding: bool,
     pub title: String,
@@ -148,6 +152,8 @@ pub struct PlayerVm {
 impl Default for PlayerVm {
     fn default() -> Self {
         Self {
+            loaded_generation: None,
+            completion: None,
             status: String::new(),
             transcoding: false,
             title: String::new(),
@@ -196,6 +202,13 @@ impl Default for PlayerVm {
 }
 
 impl PlayerVm {
+    /// Between requesting Next and its response, the old item still owns
+    /// the visible controls. A second click must not request it again.
+    pub fn can_advance(&self, generation: u64) -> bool {
+        self.loaded_generation
+            .is_none_or(|loaded| loaded == generation)
+    }
+
     /// The fraction of the timeline drawn as played.
     pub fn played_ratio(&self) -> f32 {
         if self.duration > 0.0 {
@@ -252,6 +265,40 @@ fn jellyfin_tracks(
     if mapped.is_empty() { tracks } else { mapped }
 }
 
+/// Resolve natural completion only after this frame's input is known.
+/// An explicit transport action wins, in either queue order. Seeking keeps
+/// the same load, so a later genuine EOF must still be able to advance.
+pub fn take_completion(
+    player: &mut PlayerVm,
+    generation: u64,
+    actions: &[UiAction],
+    autoplay: impl FnOnce() -> bool,
+) -> Option<UiAction> {
+    if player.completion.take()? != generation
+        || actions.iter().any(|action| {
+            matches!(
+                action,
+                UiAction::PlayNext
+                    | UiAction::PlayPrevious(_)
+                    | UiAction::ReplayCurrent
+                    | UiAction::LeavePlayer
+                    | UiAction::GoBack
+                    | UiAction::SeekRelative(_)
+                    | UiAction::SeekAbsolute(_)
+            )
+        })
+    {
+        return None;
+    }
+    Some(if autoplay() {
+        UiAction::PlayNext
+    } else if player.repeat == RepeatMode::All {
+        UiAction::ReplayCurrent
+    } else {
+        UiAction::LeavePlayer
+    })
+}
+
 /// Applies one mpv worker event. Runs on the UI thread.
 pub fn apply_player_event(
     state: &mut UiState,
@@ -260,7 +307,12 @@ pub fn apply_player_event(
 ) {
     let player = &mut state.player;
     match event {
-        PlayerEvent::Loaded { transcoding } => {
+        PlayerEvent::Loaded {
+            generation,
+            transcoding,
+        } => {
+            player.loaded_generation = Some(generation);
+            player.completion = None;
             player.status.clear();
             player.loading = false;
             player.transcoding = transcoding;
@@ -337,7 +389,7 @@ pub fn apply_player_event(
                 stats.dropped_frames = dropped_frames;
             }
         }
-        PlayerEvent::Ended => player.status = "Playback ended".to_owned(),
+        PlayerEvent::Ended => player.completion = player.loaded_generation,
         // Only here for the repaint every player event brings: that frame
         // builds the render context, or releases it after the player is left.
         PlayerEvent::RenderRequested | PlayerEvent::Idle => {}
@@ -418,6 +470,8 @@ pub fn present_playback_started(
     context.ui.update(move |state| {
         let now = state.ctx.input(|input| input.time);
         let player = &mut state.player;
+        player.loaded_generation = None;
+        player.completion = None;
         player.title = title.title;
         player.item_id = title.item_id;
         player.favorite = title.favorite;
@@ -467,7 +521,9 @@ pub fn present_playback_started(
 pub fn present_playback_failed(context: &AppContext, message: String) {
     context.ui.update(move |state| {
         state.busy = false;
-        // Also on the player, for a failure while moving to the next item.
+        // Permit retry after a failed move to the next item.
+        state.player.loaded_generation = None;
+        state.player.completion = None;
         state.player.loading = false;
         state.player.buffering = false;
         state.player.status.clone_from(&message);
@@ -1732,6 +1788,81 @@ fn draw_menus(ui: &mut Ui, state: &mut UiState, _screen: Rect, actions: &mut Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_transport_wins_and_stale_eof_cannot_advance_a_slow_replacement() {
+        let mut state = UiState::new(egui::Context::default());
+        let tracks = Default::default();
+        apply_player_event(
+            &mut state,
+            PlayerEvent::Loaded {
+                generation: 1,
+                transcoding: false,
+            },
+            &tracks,
+        );
+        for action in [
+            UiAction::PlayNext,
+            UiAction::PlayPrevious(0.),
+            UiAction::LeavePlayer,
+            UiAction::GoBack,
+            UiAction::SeekRelative(-5.),
+            UiAction::SeekAbsolute(0.),
+        ] {
+            apply_player_event(&mut state, PlayerEvent::Ended, &tracks);
+            assert_eq!(
+                take_completion(&mut state.player, 1, &[action], || true),
+                None
+            );
+            assert_eq!(take_completion(&mut state.player, 1, &[], || true), None);
+        }
+        // Next has already incremented the generation, but the delayed
+        // response has not yet produced a new Loaded event.
+        assert!(state.player.can_advance(1));
+        assert!(!state.player.can_advance(2));
+        for autoplay in [true, false] {
+            apply_player_event(&mut state, PlayerEvent::Ended, &tracks);
+            assert_eq!(
+                take_completion(&mut state.player, 2, &[], || autoplay),
+                None
+            );
+        }
+        apply_player_event(
+            &mut state,
+            PlayerEvent::Loaded {
+                generation: 2,
+                transcoding: false,
+            },
+            &tracks,
+        );
+        assert!(state.player.can_advance(2));
+        apply_player_event(&mut state, PlayerEvent::Ended, &tracks);
+        assert_eq!(
+            take_completion(&mut state.player, 2, &[], || true),
+            Some(UiAction::PlayNext)
+        );
+        assert_eq!(take_completion(&mut state.player, 2, &[], || true), None);
+    }
+
+    #[test]
+    fn completion_after_seek_still_repeats_or_leaves() {
+        for (repeat, action) in [
+            (RepeatMode::All, UiAction::ReplayCurrent),
+            (RepeatMode::None, UiAction::LeavePlayer),
+        ] {
+            let mut player = PlayerVm {
+                completion: Some(5),
+                repeat,
+                ..Default::default()
+            };
+            assert_eq!(
+                take_completion(&mut player, 5, &[UiAction::SeekAbsolute(1.)], || false),
+                None
+            );
+            player.completion = Some(5);
+            assert_eq!(take_completion(&mut player, 5, &[], || false), Some(action));
+        }
+    }
 
     #[test]
     fn the_timeline_draws_the_played_fraction_and_nothing_without_a_duration() {

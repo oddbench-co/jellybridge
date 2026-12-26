@@ -38,6 +38,7 @@ pub enum PlayerCommand {
     /// The renderer swapped the final picture for this EOF request.
     Drained(u64),
     Load {
+        generation: u64,
         uri: String,
         source: Source,
         health: StreamHealth,
@@ -151,6 +152,7 @@ impl std::fmt::Display for HardwareDecodePath {
 #[derive(Clone, Debug)]
 pub enum PlayerEvent {
     Loaded {
+        generation: u64,
         transcoding: bool,
     },
     Paused(bool),
@@ -627,6 +629,7 @@ struct ActiveVideo {
     conversion: Option<ConversionSize>,
     picture: Option<Picture>,
     resize_at: Option<Instant>,
+    restore_drop: Option<(Instant, String)>,
 }
 
 impl ActiveVideo {
@@ -652,16 +655,48 @@ impl ActiveVideo {
         };
         let conversion = picture.conversion(viewport, aspect == AspectMode::Auto, self.conversion);
         if self.conversion != conversion {
-            let filter = Route::filter(self.output, conversion);
+            // Draining and reopening Vulkan briefly delays video. Let mpv
+            // recover that small skew by adjusting presentation times
+            // instead of discarding the first pictures after the resize.
+            // File-local scope also restores the policy on stop/replacement.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            if let Some((at, _)) = &mut self.restore_drop {
+                *at = deadline;
+            } else if let Ok(policy) = mpv.get_string("framedrop")
+                && policy != "no"
+            {
+                match mpv.set_property("file-local-options/framedrop", Value::Str("no")) {
+                    Ok(()) => self.restore_drop = Some((deadline, policy)),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not protect pictures during resize")
+                    }
+                }
+            }
+            let filter = Route::filter(self.output, Some(picture), conversion);
             match mpv.command(&["vf", "set", &filter]) {
                 Ok(()) => self.conversion = conversion,
                 Err(error) => tracing::warn!(%error, "could not resize the Dolby Vision filter"),
             }
         }
     }
+
+    fn restore_framedrop(&mut self, mpv: &Mpv, now: Instant) {
+        if let Some((deadline, policy)) = &self.restore_drop {
+            // Do not suppress legitimate drops on an overloaded device.
+            if now < *deadline && !mpv.get_f64("avsync").is_ok_and(|s| s.abs() > 0.15) {
+                return;
+            }
+            if let Err(error) = mpv.set_property("file-local-options/framedrop", Value::Str(policy))
+            {
+                tracing::warn!(%error, "could not restore frame drop policy");
+            }
+            self.restore_drop = None;
+        }
+    }
 }
 
 struct PendingLoad {
+    generation: u64,
     uri: String,
     source: Source,
     health: StreamHealth,
@@ -681,7 +716,9 @@ struct PendingLoad {
 
 impl PendingLoad {
     fn open(&mut self, mpv: &Mpv) -> Result<(), libmpv::Error> {
-        let options = self.route.options(self.output, self.conversion);
+        let options = self
+            .route
+            .options(self.output, self.picture, self.conversion);
         tracing::info!(source=?self.source, route=?self.route, output=?self.output, "opening video");
         mpv.loadfile(&self.uri, &options)?;
         self.entry = mpv.get_i64("playlist/0/id")?;
@@ -831,6 +868,9 @@ fn worker_loop(
             end.deadline,
             active_color
                 .as_ref()
+                .and_then(|video| video.restore_drop.as_ref().map(|(at, _)| *at)),
+            active_color
+                .as_ref()
                 .filter(|_| !end.eof)
                 .and_then(|video| video.resize_at),
         ]
@@ -929,6 +969,7 @@ fn worker_loop(
                             None
                         },
                         resize_at: None,
+                        restore_drop: None,
                     };
                     video.viewport_changed(slot.viewport(), load_state.aspect);
                     active_color = Some(video);
@@ -947,6 +988,7 @@ fn worker_loop(
                     }
                     let _ = load.checked.send(Ok(()));
                     event_sink(PlayerEvent::Loaded {
+                        generation: load.generation,
                         transcoding: load.source == Source::ServerSdr,
                     });
                     event_sink(PlayerEvent::HardwarePath(classify_hwdec(&frame.decoder)));
@@ -1114,12 +1156,11 @@ fn worker_loop(
         {
             load.fail(&mpv, Failure::Timeout);
         }
-        if loaded
-            && !end.eof
-            && let Some(video) = &mut active_color
-            && video.resize_at.is_some()
-        {
-            video.resize_if_due(&mpv, slot.viewport(), load_state.aspect);
+        if loaded && let Some(video) = &mut active_color {
+            video.restore_framedrop(&mpv, Instant::now());
+            if !end.eof && video.resize_at.is_some() {
+                video.resize_if_due(&mpv, slot.viewport(), load_state.aspect);
+            }
         }
         if loaded && (poll_now || (!paused && Instant::now() >= next_progress_poll)) {
             poll_now = false;
@@ -1209,6 +1250,7 @@ fn apply_command(
             Ok(())
         }
         PlayerCommand::Load {
+            generation,
             uri,
             source,
             health,
@@ -1225,6 +1267,7 @@ fn apply_command(
             *pending_load = None;
             let software = std::env::var("JELLYBRIDGE_HWDEC").is_ok_and(|v| v == "no");
             let mut load = PendingLoad {
+                generation,
                 uri,
                 source,
                 health,

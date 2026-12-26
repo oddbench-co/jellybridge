@@ -11,6 +11,7 @@ python3 scripts/colour/check.py --fallback
 python3 scripts/colour/check.py --failures
 python3 scripts/colour/check.py --switch
 python3 scripts/colour/check.py --presentation
+python3 scripts/colour/check.py --next
 python3 scripts/colour/check.py --resize --hwdec auto-copy
 ```
 
@@ -78,13 +79,30 @@ advance the count. The probe stops drawing immediately on Ended. It repeats
 the sequence without audio, then tests Profile 5 with AAC ending before
 the final picture. The centre bars still use the standard colour tests.
 
+`--next` requests the next item during the pending final swap and delays
+its PlaybackInfo response by 280 ms. It exercises manual Next with autoplay
+off and on, then natural autoplay. Each case must keep all 96 pictures
+of both items, complete the old item before replacement, and request the
+next stream exactly once.
+
 `--resize` uses the same checks with 3840×2160 Profile 5 and alternates
 between 1920×1080 and 1921×1080 six times at 250 ms intervals. A second
-run holds 2048×1152, grows to 2050×1154 for 1.6 s, then returns. Both require
+run holds 2048×1152, grows to 2050×1154 for 1.6 s, then returns. A third
+run grows from 2050×1154 to 2304×1296 and back. On integrated Vulkan this
+requires two live changes of the conversion size. All runs require
 all steps, a maximum 150 ms between different pictures, null audio output,
 zero VO and decoder drops, and A/V differences below 150 ms overall and
 80 ms over the final 20 samples. This is a throughput test. Run it on an
 otherwise idle machine with a suitable Vulkan device, and report any drops.
+
+To require proportional conversion on an integrated GPU, append
+`--integrated-icd /usr/share/vulkan/icd.d/radeon_icd.json` or the local
+ICD path for that GPU. To require native 3840×2160 output from the filter
+with NVIDIA EGL and Vulkan, append `--nvidia` instead. It uses the NVIDIA
+GLVND and Vulkan manifests in `/usr/share` and needs EGL_EXT_platform_device.
+That run checks a control swap, calls the Vulkan sizing query from a worker
+thread, and checks another swap before playback. All modes check the return
+value of every EGL pbuffer swap. This cannot verify physical scanout.
 
 ## What runs
 
