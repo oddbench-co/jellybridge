@@ -551,6 +551,8 @@ fn worker_loop(
     // mpv has an event or `PlayerSender` wakes it for a command.
     let mut loaded = false;
     let mut paused = false;
+    // mpv's own word for having no file, neither playing nor opening.
+    let mut nothing_open = false;
     let mut poll_now = false;
     let mut stats = false;
     let mut next_progress_poll = Instant::now();
@@ -574,10 +576,16 @@ fn worker_loop(
                         // A new item starts with Playback Info closed.
                         stats = false;
                     }
+                    let left = matches!(command, PlayerCommand::Stop);
                     if let Err(error) = apply_command(&mpv, command, &mut load_state, event_sink) {
                         event_sink(PlayerEvent::Error(format!(
                             "player command failed: {error}"
                         )));
+                    }
+                    // The file did not open, or the server had none: no
+                    // END_FILE follows that would say so.
+                    if left && nothing_open {
+                        slot.set_idle(true);
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -601,12 +609,18 @@ fn worker_loop(
             timeout = 0.0;
             match event {
                 Ok(Event::FileLoaded) => {
-                    if let Some(load) = load_state.pending_load.take()
-                        && let Err(error) = prepare_start(&mpv, &load, &load_state)
-                    {
-                        event_sink(PlayerEvent::Error(format!(
-                            "post-load setup failed: {error}"
-                        )));
+                    if let Some(load) = load_state.pending_load.take() {
+                        if let Err(error) = prepare_start(&mpv, &load, &load_state) {
+                            event_sink(PlayerEvent::Error(format!(
+                                "post-load setup failed: {error}"
+                            )));
+                        }
+                        // The interface and the reports count on a title that
+                        // starts running, and were reset to that after a
+                        // pause pressed early.
+                        if load_state.open_paused {
+                            event_sink(PlayerEvent::Paused(true));
+                        }
                     }
                 }
                 Ok(Event::PropertyChange {
@@ -616,6 +630,16 @@ fn worker_loop(
                     paused = value;
                     poll_now = true;
                     event_sink(PlayerEvent::Paused(value));
+                }
+                Ok(Event::PropertyChange {
+                    name: "idle-active",
+                    value: Some(Value::Flag(value)),
+                }) => {
+                    nothing_open = value;
+                    // Can come after the viewer has left.
+                    if nothing_open && load_state.uri.is_empty() {
+                        slot.set_idle(true);
+                    }
                 }
                 Ok(Event::PropertyChange {
                     name: "volume",
@@ -756,6 +780,7 @@ fn configure_observers(mpv: &Mpv) -> Result<(), libmpv::Error> {
     mpv.observe_double("speed", 5)?;
     mpv.observe_flag("paused-for-cache", 6)?;
     mpv.observe_flag("eof-reached", 7)?;
+    mpv.observe_flag("idle-active", 8)?;
     Ok(())
 }
 
@@ -779,9 +804,18 @@ struct LoadState {
     external_stream_indexes: Vec<i64>,
     /// The subtitle files added so far: path and Jellyfin index.
     added_subtitles: Vec<(String, i64)>,
+    /// The viewer pressed pause for a title that was still opening. Ends with
+    /// that title, unlike mpv's own `pause`.
+    open_paused: bool,
 }
 
 impl LoadState {
+    /// Nothing plays yet: the server is still being asked for the title, or
+    /// mpv is opening its file.
+    fn is_opening(&self) -> bool {
+        self.uri.is_empty() || self.pending_load.is_some()
+    }
+
     /// Adds a subtitle file to the playing video, switched on if it is the
     /// one to start with and the viewer has not picked anything since.
     fn add_subtitle(
@@ -874,6 +908,9 @@ fn apply_command(
             let loading = mpv
                 .set_property("speed", Value::Double(1.0))
                 .and_then(|()| mpv.command(&["loadfile", &uri, "replace"]));
+            // With no title to replace, a pause was pressed for this one, on
+            // the player that waits for the server.
+            let open_paused = state.uri.is_empty() && state.open_paused;
             *state = LoadState {
                 pending_load: Some(PendingLoad {
                     start_seconds,
@@ -883,6 +920,7 @@ fn apply_command(
                 uri,
                 wanted_subtitle: subtitle_source_index,
                 external_stream_indexes,
+                open_paused,
                 ..LoadState::default()
             };
             loading
@@ -904,6 +942,11 @@ fn apply_command(
             // The track list is the only thing the subtitle menu is built
             // from, so it has to be re-read for the new entry to appear.
             event_sink(read_tracks(mpv, state));
+            Ok(())
+        }
+        PlayerCommand::TogglePaused if state.is_opening() => {
+            state.open_paused = !state.open_paused;
+            event_sink(PlayerEvent::Paused(state.open_paused));
             Ok(())
         }
         PlayerCommand::TogglePaused => mpv.command(&["cycle", "pause"]),
@@ -936,6 +979,10 @@ fn apply_command(
         PlayerCommand::Stop => {
             log_frame_drops(mpv);
             state.uri.clear();
+            // Left while still opening: nothing is coming any more, and the
+            // player may be unloaded.
+            state.pending_load = None;
+            state.open_paused = false;
             mpv.command(&["stop"])
         }
         PlayerCommand::Shutdown | PlayerCommand::Unload => Ok(()),
@@ -1072,10 +1119,13 @@ fn track_label(id: i64, language: Option<&str>, title: Option<&str>) -> String {
     }
 }
 
-/// Before the first picture: the position and the audio to start with, and no
-/// subtitle, or mpv would show one of its own choosing until
+/// Before the first picture: running or paused, the position and the audio to
+/// start with, and no subtitle, or mpv would show one of its own choosing until
 /// [`start_subtitles`].
 fn prepare_start(mpv: &Mpv, load: &PendingLoad, state: &LoadState) -> Result<(), libmpv::Error> {
+    // mpv keeps `pause` from one file to the next. The title before is gone by
+    // now, so lifting its pause cannot let it run on for a moment.
+    mpv.set_property("pause", Value::Flag(state.open_paused))?;
     if load.start_seconds > 0.0 {
         mpv.command(&["seek", &load.start_seconds.to_string(), "absolute+exact"])?;
     }
@@ -1256,5 +1306,257 @@ mod tests {
         assert_eq!(AspectMode::Auto.mpv_properties(), (true, 0.0));
         assert_eq!(AspectMode::Cover.mpv_properties(), (true, 1.0));
         assert_eq!(AspectMode::Fill.mpv_properties(), (false, 0.0));
+    }
+
+    /// The worker with a real mpv, without window or sound, and ten seconds of
+    /// silence to play.
+    struct TestPlayer {
+        commands: PlayerSender,
+        events: Receiver<PlayerEvent>,
+        worker: Option<JoinHandle<()>>,
+        slot: RenderClientSlot,
+        file: PathBuf,
+    }
+
+    impl TestPlayer {
+        /// `None` where libmpv is not installed.
+        fn start(name: &str) -> Option<Self> {
+            let mpv = match Mpv::create() {
+                Ok(mpv) => mpv,
+                Err(error) => {
+                    eprintln!("skipped, no libmpv: {error}");
+                    return None;
+                }
+            };
+            for (option, value) in [
+                ("config", "no"),
+                ("vo", "null"),
+                ("ao", "null"),
+                ("keep-open", "yes"),
+            ] {
+                mpv.set_option(option, value).unwrap();
+            }
+            mpv.initialize().unwrap();
+            configure_observers(&mpv).unwrap();
+
+            // 8000 samples a second, one byte each.
+            let mut wav = b"RIFF\xa4\x38\x01\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+            wav.extend(b"\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x80\x38\x01\0");
+            wav.resize(wav.len() + 80_000, 0x80);
+            let file =
+                std::env::temp_dir().join(format!("jellybridge-{name}-{}.wav", std::process::id()));
+            std::fs::write(&file, wav).unwrap();
+
+            let wake = Arc::new(WakeTarget(Mutex::new(Some(mpv_handle_of(&mpv)))));
+            let (sender, receiver) = mpsc::channel();
+            let commands = PlayerSender {
+                sender,
+                wake: wake.clone(),
+            };
+            let (seen, events) = mpsc::channel();
+            let slot = RenderClientSlot::default();
+            let worker_slot = slot.clone();
+            let worker = thread::spawn(move || {
+                worker_loop(
+                    mpv,
+                    PlayerCommand::Prepare,
+                    &receiver,
+                    &wake,
+                    &worker_slot,
+                    &|event| {
+                        let _ = seen.send(event);
+                    },
+                );
+            });
+            Some(Self {
+                commands,
+                events,
+                worker: Some(worker),
+                slot,
+                file,
+            })
+        }
+
+        fn send(&self, command: PlayerCommand) {
+            self.commands.send(command).unwrap();
+        }
+
+        fn load(&self) {
+            self.load_from(self.file.to_str().unwrap());
+        }
+
+        fn load_from(&self, uri: &str) {
+            self.send(PlayerCommand::Load {
+                uri: uri.to_owned(),
+                start_seconds: 0.0,
+                subtitles: Vec::new(),
+                audio_source_index: None,
+                subtitle_source_index: None,
+                external_stream_indexes: Vec::new(),
+            });
+        }
+
+        /// Whether the title just loaded runs, and the last word on "paused"
+        /// that the interface and the reports got since it was loaded.
+        fn runs(&self) -> (bool, Option<bool>) {
+            let mut said_paused = None;
+            let mut loaded = false;
+            // Without a clock running, nothing is reported after the start.
+            while let Ok(event) = self.events.recv_timeout(Duration::from_millis(700)) {
+                match event {
+                    PlayerEvent::Loaded => loaded = true,
+                    PlayerEvent::Paused(paused) => said_paused = Some(paused),
+                    PlayerEvent::Position { seconds, .. } if loaded && seconds > 0.3 => {
+                        return (true, said_paused);
+                    }
+                    PlayerEvent::Error(error) => panic!("{error}"),
+                    _ => {}
+                }
+            }
+            assert!(loaded, "the title did not open");
+            (false, said_paused)
+        }
+
+        /// After "play": the word on "paused" once the time moves again.
+        fn runs_on(&self) -> Option<bool> {
+            let mut said_paused = None;
+            loop {
+                match self.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    PlayerEvent::Paused(paused) => said_paused = Some(paused),
+                    PlayerEvent::Position { seconds, .. } if seconds > 0.3 => return said_paused,
+                    _ => {}
+                }
+            }
+        }
+
+        /// Leaves the player as the window does: once mpv is idle, it lets go
+        /// of the picture and has mpv unloaded. Whether that came to pass.
+        fn unloads_after_leaving(&self) -> bool {
+            let within_seconds = |done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !done() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                done()
+            };
+            self.send(PlayerCommand::Stop);
+            within_seconds(&|| self.slot.player_idle()) && {
+                self.send(PlayerCommand::Unload);
+                within_seconds(&|| self.worker.as_ref().unwrap().is_finished())
+            }
+        }
+
+        /// Presses pause and waits until the player has said so.
+        fn pause(&self) {
+            self.send(PlayerCommand::TogglePaused);
+            loop {
+                let event = self.events.recv_timeout(Duration::from_secs(5)).unwrap();
+                if matches!(event, PlayerEvent::Paused(true)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    impl Drop for TestPlayer {
+        fn drop(&mut self) {
+            let _ = self.commands.send(PlayerCommand::Shutdown);
+            let _ = self.worker.take().map(JoinHandle::join);
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
+
+    #[test]
+    fn a_title_starts_playing_after_a_paused_one() {
+        let Some(player) = TestPlayer::start("after-paused") else {
+            return;
+        };
+        player.load();
+        assert!(player.runs().0);
+        player.pause();
+        // The next episode, straight from the paused one.
+        player.load();
+        assert!(player.runs().0, "the next episode stands still");
+        player.pause();
+        // Left, and another title opened.
+        player.send(PlayerCommand::Stop);
+        player.load();
+        assert!(player.runs().0, "the title after leaving stands still");
+    }
+
+    #[test]
+    fn a_pause_pressed_while_a_title_opens_counts_for_it() {
+        let Some(player) = TestPlayer::start("opens-paused") else {
+            return;
+        };
+        // On the player that still waits for the server.
+        player.pause();
+        player.load();
+        assert_eq!(player.runs(), (false, Some(true)), "before the load");
+        player.send(PlayerCommand::Stop);
+        player.load();
+        assert!(player.runs().0, "the pause outlived its title");
+        // The same after a paused title: mpv has no change to announce then.
+        player.pause();
+        player.send(PlayerCommand::Stop);
+        player.pause();
+        player.load();
+        assert_eq!(player.runs(), (false, Some(true)), "after a paused one");
+        // On the next one, while mpv opens it.
+        player.load();
+        player.send(PlayerCommand::TogglePaused);
+        assert_eq!(player.runs(), (false, Some(true)), "during the load");
+        // It plays when told to, and nothing is left for the title after it.
+        player.send(PlayerCommand::TogglePaused);
+        assert_eq!(player.runs_on(), Some(false));
+        player.load();
+        assert!(player.runs().0);
+    }
+
+    #[test]
+    fn mpv_is_unloaded_after_leaving_a_playing_title() {
+        let Some(player) = TestPlayer::start("left-playing") else {
+            return;
+        };
+        player.load();
+        assert!(player.runs().0);
+        assert!(player.unloads_after_leaving());
+    }
+
+    #[test]
+    fn mpv_is_unloaded_after_leaving_a_title_that_is_still_opening() {
+        let Some(player) = TestPlayer::start("left-opening") else {
+            return;
+        };
+        // A server that takes the connection and never answers.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        player.load_from(&format!("http://{}/", server.local_addr().unwrap()));
+        let _connection = server.accept().unwrap();
+        assert!(player.unloads_after_leaving());
+    }
+
+    #[test]
+    fn mpv_is_unloaded_after_leaving_a_title_that_did_not_open() {
+        // At once, before mpv has settled, and after reading the message.
+        for (name, wait) in [("left-failed", 0), ("left-failed-later", 200)] {
+            let Some(player) = TestPlayer::start(name) else {
+                return;
+            };
+            player.load_from("/does/not/exist.mkv");
+            while !matches!(
+                player.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                PlayerEvent::Error(_)
+            ) {}
+            thread::sleep(Duration::from_millis(wait));
+            assert!(player.unloads_after_leaving(), "{name}");
+        }
+    }
+
+    #[test]
+    fn mpv_is_unloaded_when_the_server_had_nothing_to_play() {
+        let Some(player) = TestPlayer::start("left-empty") else {
+            return;
+        };
+        assert!(player.unloads_after_leaving());
     }
 }

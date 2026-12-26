@@ -105,6 +105,12 @@ device) held by the mpv core.
    for them as the first does.
 3. Then the worker destroys the mpv core (`PlayerCommand::Unload`) and goes
    back to having no mpv. libmpv stays loaded, so rebuilding is ~2.6 ms.
+
+The idle signal has to come for every way out of the player. It once came only
+at the end of a file, so leaving a title that was still opening, had failed to
+open or was not there kept mpv: 178 MB instead of 94 MB, and 312 MB of graphics
+memory. The worker now also follows mpv's `idle-active`.
+
 *Two UX traps found on the way.* Freeing the context right after `stop` froze
 the UI for 313 ms: mpv's video output still held a last frame and waited for
 it to be rendered (log: `mpv_render_context_render() not being called or
