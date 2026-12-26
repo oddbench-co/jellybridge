@@ -1061,7 +1061,7 @@ fn draw_bottom_chrome(
     if favorite {
         let player = &mut state.player;
         player.favorite = !player.favorite;
-        clicked.push(UiAction::SetFavorite {
+        clicked.push(UiAction::SetPlayingFavorite {
             id: player.item_id.clone(),
             favorite: player.favorite,
         });

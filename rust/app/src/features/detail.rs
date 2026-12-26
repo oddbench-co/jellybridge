@@ -432,6 +432,11 @@ impl DetailModel {
         }
     }
 
+    /// Shows `id` as a favorite, or not, wherever the page lists it.
+    pub fn show_favorite(&mut self, id: &str, favorite: bool) {
+        self.update_item(id, |item| item.favorite = favorite);
+    }
+
     /// Whether a watched/favorite toggle is still waiting on the server.
     pub fn has_pending_mutations(&self) -> bool {
         !self.mutations.is_empty()
@@ -868,6 +873,24 @@ mod tests {
 
         assert!(model.snapshot().page.is_none());
         assert!(model.snapshot().busy);
+    }
+
+    #[test]
+    fn a_favorite_set_in_the_player_shows_on_the_page_it_was_started_from() {
+        let mut model = DetailModel::default();
+        // Started from a card: no page, and nothing to go wrong.
+        model.show_favorite("episode", true);
+        assert!(!model.is_active());
+
+        model.update(DetailMessage::Loaded(Box::new(page(
+            "episode",
+            DetailKind::Episode,
+        ))));
+        model.show_favorite("another episode", true);
+        assert!(!model.snapshot().page.unwrap().item.favorite);
+        model.show_favorite("episode", true);
+        assert!(model.snapshot().page.unwrap().item.favorite);
+        assert!(!model.has_pending_mutations());
     }
 
     #[test]

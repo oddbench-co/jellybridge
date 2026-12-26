@@ -115,6 +115,11 @@ pub enum UiAction {
         id: String,
         favorite: bool,
     },
+    /// The player's heart, for the item it plays.
+    SetPlayingFavorite {
+        id: String,
+        favorite: bool,
+    },
     /// An entry of the item page's audio or subtitle list was picked.
     DetailTrack(TrackType, usize),
     OpenExternalUrl(String),
@@ -423,6 +428,9 @@ impl JellyBridgeApp {
                 context,
                 DetailMessage::SetFavorite { id, favorite },
             ),
+            UiAction::SetPlayingFavorite { id, favorite } => {
+                features::playback::set_playing_favorite(context, id, favorite);
+            }
             UiAction::DetailTrack(kind, index) => {
                 features::detail::select_detail_track(context, kind, index);
             }

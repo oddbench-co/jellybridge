@@ -278,6 +278,38 @@ pub fn pick_subtitle(context: &AppContext, index: usize) {
         .note_tracks(|tracks| tracks.subtitle = number);
 }
 
+/// The heart in the player. What plays need not be on the item page
+/// underneath, or have one: it may come from a card, or be a later episode.
+/// The player has flipped its heart already; if the server refuses, it is
+/// flipped back and the viewer is told.
+pub fn set_playing_favorite(context: &AppContext, id: String, favorite: bool) {
+    let Some(api) = context.api() else { return };
+    show_favorite(context, &id, favorite);
+    let ctx = context.clone();
+    context.runtime.spawn(async move {
+        if let Err(error) = api.set_favorite(&id, favorite).await {
+            tracing::warn!(%error, "favorite could not be saved");
+            show_favorite(&ctx, &id, !favorite);
+            ctx.ui.update(move |state| {
+                if state.player.item_id == id {
+                    state.player.favorite = !favorite;
+                }
+                ui::show_toast(state, "The change could not be saved");
+            });
+        }
+        // The viewer may have left meanwhile, to a page read too early.
+        ctx.request_refresh();
+    });
+}
+
+/// Has the item page underneath show `id` as a favorite, or not.
+fn show_favorite(context: &AppContext, id: &str, favorite: bool) {
+    if let Ok(mut state) = context.state.lock() {
+        state.detail.show_favorite(id, favorite);
+    }
+    ui::detail::present_refresh(context, context.current_generation());
+}
+
 /// Remembers the pick of `track` and returns its number with the server.
 /// `None` for a track the server does not list: it plays, but there is
 /// nothing to describe it by.
