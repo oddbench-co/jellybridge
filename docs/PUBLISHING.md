@@ -94,38 +94,17 @@ their versions against `rust/app/Cargo.toml`.
 
 ## Credential renewal
 
-Two user timers on the maintainer's Linux desktop check the expiry dates
-hourly. They run a separately installed copy of the renewal helper outside
-the checkout. They need a running user session and a signed-in GitHub CLI
-with permission to update the two environments and run **Publish**.
+Store maintenance runs on GitHub-hosted runners in a separate private
+repository. COPR supports unattended token rotation. Snapcraft needs a new
+Ubuntu One authorization when the exported login expires. A maintainer can
+approve the private renewal run from a phone. Both jobs verify the new
+access before the next release.
 
-- COPR renewal starts 45 days before expiry. The helper uses the COPR token
-  API, saves the replacement encrypted with `systemd-creds --user`, checks
-  build permission and updates all three environment secrets. A pending
-  replacement survives an interrupted GitHub update.
-- Snap renewal starts 60 days before expiry. When Chromium is active the
-  helper opens a tab in the current browser and selects Ubuntu SSO with Orca.
-  Complete the sign-in in that tab if Ubuntu One requests it. The helper
-  checks the account, permissions, stable channel and JellyBridge access
-  before replacing the exported credential. It retries on a later day.
-
-After each rotation, the helper runs **Publish** in verification mode for the
-affected store. The desktop reports failures. The Monday
-[expiry check](../.github/workflows/store-credentials.yml) independently
-fails when either date is missing or within 21 days. It only reads the
-repository variables `COPR_EXPIRES` and `SNAP_STORE_EXPIRES` (UTC dates in
-`YYYY-MM-DD` format).
-
-Check the timers and recent results on the configured desktop with
-
-```bash
-systemctl --user list-timers 'jellybridge-renew@*'
-journalctl --user -u jellybridge-renew@copr -u jellybridge-renew@snap -n 20
-```
-
-The manual steps below are for recovery. Before replacing credentials by
-hand, pause the relevant timer and resync its local state and GitHub expiry
-date before restarting it. Generating a COPR token invalidates the old one.
+The public workflow uses [a small helper](../scripts/store-access.py) to
+read the current encrypted credential for its store. Only the publishing
+command receives the decrypted value. Store output is suppressed in the
+public log, including when a command fails. Use the store dashboard or
+private maintenance workflow to investigate a failure.
 
 ## Snap Store
 
@@ -143,23 +122,9 @@ The job checks the snap against `SHA256SUMS.txt` and verifies the name,
 version, amd64 architecture and `GPL-3.0-or-later` license. It checks the
 current stable version before uploading and confirms the version afterwards.
 
-The registered snap uses a scoped login in the `snap-store` GitHub environment.
-To rotate it, use Snapcraft 8.14.5 with Candid, matching the pinned Canonical
-image in the workflow. Run these commands from the repository root on Linux
-and complete the Ubuntu One sign-in in the browser.
-
-```bash
-(
-  set -eu
-  umask 077
-  private=$(mktemp -d)
-  trap 'rm -f "$private/login" && rmdir "$private"' EXIT
-  SNAPCRAFT_STORE_AUTH=candid snapcraft export-login --snaps jellybridge --channels stable \
-    --acls package_access,package_push,package_update,package_release \
-    --expires "$(date -u -d '+1 year' +%FT%TZ)" "$private/login"
-  gh secret set --env snap-store SNAPCRAFT_STORE_CREDENTIALS < "$private/login"
-)
-```
+The exported login is limited to JellyBridge, the stable channel and
+the access, push, update and release permissions. Keep the Snapcraft
+version used for renewal compatible with the pinned publishing image.
 
 The first upload goes through the store's automatic review (interfaces used
 are all auto-connected ones, so no manual review is expected). Later
@@ -220,9 +185,8 @@ One-time setup:
    chroots `fedora-<current>-x86_64`, `fedora-<current-1>-x86_64` and
    `fedora-rawhide-x86_64`. Description and instructions can repeat the RPM
    Fusion note from the spec.
-2. Copy the three values from the [COPR API page](https://copr.fedorainfracloud.org/api/)
-   into the `fedora-copr` environment secrets `COPR_LOGIN`, `COPR_USERNAME`
-   and `COPR_TOKEN`. Rotate them together before the expiry shown on the page.
+2. Configure access in the private maintenance workflow. Issuing another
+   token on the COPR API page invalidates the current one.
 
 The job checks the spec's name, version and license and the availability of
 the vendored crates. It checks build permission with COPR, submits the spec
@@ -293,12 +257,10 @@ So the manifest and the submission are yours to write. What it needs:
 
 ## Secrets
 
-Under **Settings → Environments**, limit both store environments to the
-`main` branch and tags matching `v*`. Each job reads only its own environment.
-Use the [verification run](#automatic-publishing) after changing a secret.
+The `snap-store` and `fedora-copr` environments allow deployment from
+`main` and release tags matching `v*`. Each environment has its own
+read-only deploy key (`STORE_READ_KEY`), encryption key (`STORE_STATE_KEY`)
+and remote name (`STORE_REMOTE`). Run the [verification check](#automatic-publishing)
+after changing them. Do not copy these values into issues or release assets.
 
-| Secret | GitHub scope | Where it comes from |
-| --- | --- | --- |
-| `SNAPCRAFT_STORE_CREDENTIALS` | `snap-store` environment | `snapcraft export-login` |
-| `AUR_SSH_PRIVATE_KEY` | Repository | the private key whose public half is in the AUR account |
-| `COPR_LOGIN`, `COPR_USERNAME`, `COPR_TOKEN` | `fedora-copr` environment | https://copr.fedorainfracloud.org/api/ |
+The optional AUR job reads the repository secret `AUR_SSH_PRIVATE_KEY`.
