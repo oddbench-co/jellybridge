@@ -1,0 +1,50 @@
+<h2>Snap Store</h2>
+<p>With snapd installed, open the <a href="https://snapcraft.io/jellybridge">JellyBridge store page</a> or install the stable release from a terminal. Snap handles updates automatically.</p>
+<pre><code>sudo snap install jellybridge</code></pre>
+
+<h2>Flatpak</h2>
+<p>Install from the JellyBridge repository for your user account. Flatpak may also ask to get the Freedesktop runtime from Flathub.</p>
+<pre><code>flatpak install --user --from https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/jellybridge.flatpakref
+flatpak run co.oddbench.JellyBridge</code></pre>
+<p>Run <code>flatpak update</code> to update. To find the app in a software center, <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#flatpak">add the JellyBridge Flatpak repository</a>.</p>
+
+<h2 id="repositories">Package repositories</h2>
+<p>Use these guides to add a repository and receive updates through your package manager. For APT, DNF, Zypper and pacman, <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#check-the-signing-key-for-appimage-apt-rpm-and-pacman">verify the signing key first</a> and continue in the same terminal.</p>
+<dl>
+  <dt>Ubuntu, Debian and Mint</dt>
+  <dd>Use the signed <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#debian-ubuntu-and-mint">APT repository</a>, or add Oddbench’s <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#pacstall">Pacstall</a> or <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#deb-get">deb-get</a> repository.</dd>
+  <dt>Fedora and openSUSE</dt>
+  <dd>Use <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#fedora">DNF</a> or <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#opensuse">Zypper</a> for the RPM with bundled codecs. The <a href="https://copr.fedorainfracloud.org/coprs/oddbench/jellybridge/">Fedora COPR build</a> uses Fedora’s mpv and codecs.</dd>
+  <dt>Arch, Manjaro and EndeavourOS</dt>
+  <dd>The <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#arch-linux">pacman repository</a> uses Arch’s mpv package.</dd>
+  <dt>Void Linux and Gentoo</dt>
+  <dd>Use the signed <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#void-linux">XBPS repository</a> or the <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#gentoo">Gentoo Portage overlay</a> on glibc systems. XBPS has its own signing key.</dd>
+  <dt>Other package managers</dt>
+  <dd>Follow the instructions for <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#nix">Nix</a>, <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#homebrew-on-linux">Homebrew on Linux</a> or <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#zero-install">Zero Install</a>.</dd>
+</dl>
+
+<h2 id="verify">Verify a direct download</h2>
+<p>Choose a file on the <a href="/download#files">download page</a>. Use the <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#direct-downloads">verification instructions</a> and the matching signed checksums for that file. Stop if the signature or checksum fails.</p>
+<ul>
+  <li><a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#appimage">AppImage verification and launch instructions</a>. This build includes the X11 keyboard libraries.</li>
+  <li>For DEB, RPM and Arch packages, use the <a href="https://github.com/oddbench-co/jellybridge/blob/main/docs/INSTALL-LINUX.md#native-package-checksums">native package checksums</a> for the packaging revision.</li>
+  <li>For the Flatpak bundle and portable archive, use the checksums on the <a href="https://github.com/oddbench-co/jellybridge/releases/latest">GitHub release</a>.</li>
+</ul>
+<h2>Install a verified file</h2>
+<p>Open a terminal in the folder containing your download. Keep only one version of the file there and run the command for its format.</p>
+<dl>
+  <dt>Debian or Ubuntu</dt>
+  <dd><code>sudo apt install ./jellybridge_*_amd64.deb</code></dd>
+  <dt>Fedora or openSUSE</dt>
+  <dd><code>sudo dnf install ./jellybridge-*.rpm</code> or <code>sudo zypper install ./jellybridge-*.rpm</code></dd>
+  <dt>Arch Linux</dt>
+  <dd><code>sudo pacman -U ./jellybridge-*.pkg.tar.zst</code></dd>
+  <dt>Standalone Flatpak</dt>
+  <dd><code>flatpak install --user ./JellyBridge-*.flatpak</code></dd>
+  <dt>Portable archive</dt>
+  <dd>Extract the archive, open its folder and run <code>./install.sh</code> to install under <code>~/.local</code>.</dd>
+</dl>
+<h2>Windows and macOS</h2>
+<p>Version 0.1.0 ships Linux packages only. Follow the build instructions for <a href="/docs/building-from-source#windows">Windows</a> or <a href="/docs/building-from-source#macos">macOS</a>.</p>
+<h2>Uninstalling</h2>
+<p>Remove the app with the same package manager you used to install it, or delete the AppImage. Sign out first to remove the saved login. See <a href="/docs/file-locations">file locations</a> for settings and artwork left on disk.</p>

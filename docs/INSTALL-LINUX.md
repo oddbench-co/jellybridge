@@ -4,6 +4,8 @@ JellyBridge is an open source Jellyfin desktop player under
 [GPL-3.0-or-later](../LICENSE). Choose one installation method for your
 x86-64 Linux desktop. Oddbench publishes the packages through the Snap Store,
 Fedora COPR and [project repositories](https://github.com/oddbench-co/jellybridge/tree/linux-packages).
+For individual files, visit [Download JellyBridge](https://jellybridge.oddbench.co/download#files)
+and follow the [verification instructions](#direct-downloads) for your download.
 
 ## Snap Store
 
@@ -233,6 +235,36 @@ Run `sudo pacman -Syu jellybridge`.
 
 ## Direct downloads
 
+The [download page](https://jellybridge.oddbench.co/download#files) includes
+packaging fixes published after the original v0.1.0 release. Use the
+checksums that match where the file came from.
+
+- For the updated AppImage, follow [AppImage](#appimage).
+- For DEB, RPM and Arch revision 2, use [native package checksums](#native-package-checksums).
+- For the Flatpak bundle, portable archive and original release assets,
+  use [GitHub release checksums](#github-release-checksums).
+
+### Native package checksums
+
+Start with the [signing key check](#check-the-signing-key-for-appimage-apt-rpm-and-pacman).
+Copy your downloaded package into the temporary directory with
+`jellybridge.asc`. Keep the original file name. For revision 2 of 0.1.0,
+run these commands in the same terminal.
+
+```sh
+sums=SHA256SUMS-0.1.0-2.txt
+curl -fsSLO "$repo/$sums"
+curl -fsSLO "$repo/$sums.asc"
+gpg --dearmor --output jellybridge.gpg jellybridge.asc
+gpgv --keyring ./jellybridge.gpg "$sums.asc" "$sums" &&
+  sha256sum --check --ignore-missing "$sums"
+```
+
+Check for a good signature and an `OK` line naming your package before
+following the [installation commands](https://jellybridge.oddbench.co/docs/installation).
+
+### GitHub release checksums
+
 The [releases page](https://github.com/oddbench-co/jellybridge/releases)
 also has the AppImage, standalone Flatpak, snap, native packages, portable
 archive, source archives and signed checksums. Download `SHA256SUMS.txt`,
@@ -241,8 +273,8 @@ those files and the verified public key, check the signature and the file.
 
 ```sh
 gpg --dearmor --output jellybridge.gpg jellybridge.asc
-gpgv --keyring ./jellybridge.gpg SHA256SUMS.txt.asc SHA256SUMS.txt
-sha256sum --check --ignore-missing SHA256SUMS.txt
+gpgv --keyring ./jellybridge.gpg SHA256SUMS.txt.asc SHA256SUMS.txt &&
+  sha256sum --check --ignore-missing SHA256SUMS.txt
 ```
 
 Confirm that the file you chose appears with `OK` before installing.

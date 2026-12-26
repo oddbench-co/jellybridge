@@ -14,9 +14,10 @@
         <a class="btn btn--primary" href="/download" data-os-download><span data-os-label>Download</span>{{ crate::pages::icon("arrow-down")|safe }}</a>
         <a class="btn btn--secondary" href="{{ crate::content::REPO }}">{{ crate::pages::icon("github")|safe }}View on GitHub</a>
       </div>
-      <ul class="os-row" aria-label="Available for">
-        {%- for p in platforms %}
-        <li><a href="/download#{{ p.id }}">{{ crate::pages::icon(p.icon)|safe }}{{ p.name }}</a></li>
+      <ul class="os-row" aria-label="Packages and source builds">
+        <li><a href="/download#linux">{{ crate::pages::icon("linux")|safe }}Linux</a></li>
+        {%- for p in sources %}
+        <li><a href="/download#{{ p.id }}">{{ crate::pages::icon(p.icon)|safe }}{{ p.name }} source</a></li>
         {%- endfor %}
       </ul>
     </div>
@@ -69,7 +70,7 @@
    <div class="cta">
     <div>
       <h2 class="title">Get JellyBridge.</h2>
-      <p>Free for Linux, Windows and macOS. Sign in to your server and everything is there.</p>
+      <p>Download for Linux or build from source for Windows and macOS.</p>
     </div>
     <div class="actions">
       <a class="btn btn--primary" href="/download">Download</a>

@@ -17,7 +17,7 @@
     for (const link of document.querySelectorAll("[data-os-download]")) {
       link.href = "/download#" + os[0];
       const label = link.querySelector("[data-os-label]");
-      if (label) label.textContent = "Download for " + os[1];
+      if (label) label.textContent = (os[0] === "linux" ? "Download for " : "Build for ") + os[1];
     }
     const row = document.querySelector('[data-os="' + os[0] + '"]');
     if (row) {

@@ -8,11 +8,12 @@ pub const RELEASES: &str = "https://github.com/oddbench-co/jellybridge/releases"
 
 /// The version the Download page offers. Must match `rust/app/Cargo.toml` when a release is published.
 pub const VERSION: &str = "0.1.0";
-/// False until the GitHub release for `VERSION` is published: until then every download button opens
-/// the Releases page instead of linking a file that does not exist yet.
-pub const RELEASED: bool = false;
+/// Signed packaging updates are independent of the original GitHub release.
+pub const PACKAGES: &str =
+    "https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages";
+pub const REVISION: &str = "2";
 /// Last content change, for the sitemap's `lastmod`.
-pub const UPDATED: &str = "2026-10-17";
+pub const UPDATED: &str = "2026-12-27";
 
 /// An icon from `static/img/icons.svg`, by symbol id.
 pub type Icon = &'static str;
@@ -82,9 +83,9 @@ pub static FEATURES: &[Feature] = &[
     },
     Feature {
         icon: "devices",
-        title: "Runs on all major platforms",
-        body: "Packages for Linux, Windows and macOS bring their own player and codecs: there is no mpv or FFmpeg to \
-               install, and portable builds run without installing anything.",
+        title: "Choose how to install",
+        body: "Install on Linux from the Snap Store, use Flatpak or pick a package for your distribution. \
+               Windows and macOS users can build JellyBridge from source.",
     },
 ];
 
@@ -164,100 +165,70 @@ pub static SCREENSHOTS: &[Screenshot] = &[
     },
 ];
 
+/// Platforms with build instructions but no published installers.
+pub struct SourcePlatform {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub icon: Icon,
+    pub requirement: &'static str,
+}
+
+pub static SOURCE_PLATFORMS: &[SourcePlatform] = &[
+    SourcePlatform {
+        id: "windows",
+        name: "Windows",
+        icon: "windows",
+        requirement: "Windows 10 or 11, 64-bit",
+    },
+    SourcePlatform {
+        id: "macos",
+        name: "macOS",
+        icon: "apple",
+        requirement: "macOS 14+ on Apple silicon or 15+ on Intel",
+    },
+];
+
 pub struct Package {
     pub label: &'static str,
     pub note: &'static str,
-    /// File name on the GitHub release; `{v}` is replaced by `VERSION`.
-    pub file: &'static str,
+    pub href: String,
 }
 
-pub struct Platform {
-    /// Anchor on /download and the value the hero script picks.
-    pub id: &'static str,
-    pub name: &'static str,
-    pub requirement: &'static str,
-    pub icon: Icon,
-    pub packages: &'static [Package],
+pub fn linux_packages() -> [Package; 6] {
+    let release = format!("{RELEASES}/download/v{VERSION}");
+    [
+        Package {
+            label: "AppImage",
+            note: "Run without installing on glibc 2.35 or later",
+            href: format!("{PACKAGES}/appimage/JellyBridge-x86_64.AppImage"),
+        },
+        Package {
+            label: "Debian package (.deb)",
+            note: "Ubuntu 22.04+, Debian 12+ and Mint",
+            href: format!("{PACKAGES}/apt/jellybridge_{VERSION}-{REVISION}_amd64.deb"),
+        },
+        Package {
+            label: "RPM package (.rpm)",
+            note: "Fedora and openSUSE, with bundled codecs",
+            href: format!("{PACKAGES}/rpm/jellybridge-{VERSION}-{REVISION}.x86_64.rpm"),
+        },
+        Package {
+            label: "Arch package (.pkg.tar.zst)",
+            note: "Arch, Manjaro and EndeavourOS, with system mpv",
+            href: format!("{PACKAGES}/arch/jellybridge-{VERSION}-{REVISION}-x86_64.pkg.tar.zst"),
+        },
+        Package {
+            label: "Flatpak bundle (.flatpak)",
+            note: "Standalone file for Flatpak users",
+            href: format!("{release}/JellyBridge-{VERSION}-x86_64.flatpak"),
+        },
+        Package {
+            label: "Portable archive (.tar.gz)",
+            note: "Install in your home directory without root",
+            href: format!("{release}/jellybridge-{VERSION}-x86_64.tar.gz"),
+        },
+    ]
 }
-
-pub static PLATFORMS: &[Platform] = &[
-    Platform {
-        id: "windows",
-        name: "Windows",
-        requirement: "10 or 11, 64-bit",
-        icon: "windows",
-        packages: &[
-            Package {
-                label: "Installer",
-                note: "Recommended. Installs for your user only, no administrator prompt",
-                file: "JellyBridge-{v}-setup.exe",
-            },
-            Package {
-                label: "Portable .zip",
-                note: "Unpack anywhere and run jellybridge.exe",
-                file: "JellyBridge-{v}-portable.zip",
-            },
-        ],
-    },
-    Platform {
-        id: "linux",
-        name: "Linux",
-        requirement: "x86_64, glibc 2.35 or newer",
-        icon: "linux",
-        packages: &[
-            Package {
-                label: "Ubuntu, Debian, Mint (.deb)",
-                note: "Open it with the Software app",
-                file: "jellybridge_{v}_amd64.deb",
-            },
-            Package {
-                label: "Fedora, openSUSE (.rpm)",
-                note: "dnf or zypper install",
-                file: "jellybridge-{v}-1.x86_64.rpm",
-            },
-            Package {
-                label: "Arch, Manjaro (.pkg.tar.zst)",
-                note: "pacman -U, uses Arch's own mpv",
-                file: "jellybridge-{v}-1-x86_64.pkg.tar.zst",
-            },
-            Package {
-                label: "AppImage",
-                note: "Any distribution: make it executable and run it",
-                file: "JellyBridge-{v}-x86_64.AppImage",
-            },
-            Package {
-                label: "Tarball (.tar.gz)",
-                note: "No root needed: installs to ~/.local",
-                file: "jellybridge-{v}-x86_64.tar.gz",
-            },
-        ],
-    },
-    Platform {
-        id: "macos",
-        name: "macOS",
-        requirement: "Apple silicon or Intel, signed and notarized",
-        icon: "apple",
-        packages: &[
-            Package {
-                label: "Apple silicon (.dmg)",
-                note: "macOS 14 or later",
-                file: "JellyBridge-{v}-macos-arm64.dmg",
-            },
-            Package {
-                label: "Intel (.dmg)",
-                note: "macOS 15 or later",
-                file: "JellyBridge-{v}-macos-x86_64.dmg",
-            },
-        ],
-    },
-];
-
-pub static REQUIREMENTS: &[&str] = &[
-    "64-bit Linux (x86_64), Windows 10 or 11, or macOS 14+ (Apple silicon) / 15+ (Intel)",
-    "A graphics driver with OpenGL 2.0 or newer, which every current driver provides",
-    "A Jellyfin server you can reach: tested with Jellyfin 10.11 and 12",
-    "Nothing else: every package brings its own player and codecs",
-];
 
 pub struct Faq {
     pub question: &'static str,
@@ -285,13 +256,12 @@ pub static FAQS: &[Faq] = &[
     },
     Faq {
         question: "Which platforms are supported?",
-        answer: "Linux (Ubuntu, Debian, Fedora, openSUSE, Arch and any other distribution with glibc 2.35 or newer), \
-                 Windows 10 and 11, and macOS 14 or later on Apple silicon or 15 or later on Intel. See <a href=\"/download\">Download</a>.",
+        answer: r#"The <a href="/download">Linux release</a> is available for x86-64 desktops. For Windows 10 and 11 or macOS, follow the <a href="/docs/building-from-source">source build instructions</a>."#,
     },
     Faq {
         question: "Do I need to install mpv or FFmpeg?",
-        answer: "No. Every package includes the player and the codecs it needs. The Arch package is the one exception: it uses \
-                 Arch's own mpv package, which pacman installs for you.",
+        answer: "The snap, Flatpak, AppImage and direct DEB and RPM packages include mpv and codecs. Arch and Fedora COPR \
+                 use the system player. If a codec is missing on Fedora, try the bundled RPM or Flatpak.",
     },
     Faq {
         question: "Where are settings stored?",
@@ -324,9 +294,8 @@ pub static FAQS: &[Faq] = &[
                  include your system, the file's format and what the player's status line shows.",
     },
     Faq {
-        question: "When will the first public release be available?",
-        answer: "Version 0.1.0 is built and tested on every supported system, and is being prepared for release. Until then \
-                 you can <a href=\"/docs/building-from-source\">build it from source</a>.",
+        question: "How do I get updates on Linux?",
+        answer: r#"Snap updates automatically. Run <code>flatpak update</code> for the JellyBridge Flatpak, or use your usual system updates after adding a <a href="/docs/installation#repositories">package repository</a>. For a direct download, check the <a href="/download">latest release</a>."#,
     },
 ];
 
@@ -415,7 +384,7 @@ pub struct Doc {
     pub title: &'static str,
     /// `<title>` without the site suffix.
     pub seo_title: &'static str,
-    /// Meta description, 110–165 characters.
+    /// Meta description, 110–160 characters.
     pub description: &'static str,
     pub summary: &'static str,
     /// HTML.
@@ -443,7 +412,7 @@ pub static DOCS: &[Doc] = &[
         summary: "JellyBridge connects to your existing Jellyfin server and gives you a native desktop experience with the same \
                   familiar interface.",
         body: r#"<ol class="steps">
-<li><h2>Install</h2><p>Download and install JellyBridge for your system. <a href="/docs/installation">Installation</a> explains each package.</p></li>
+<li><h2>Install</h2><p>Choose a <a href="/download">Linux package</a> or build from source on Windows or macOS. Follow the <a href="/docs/installation">installation guide</a>.</p></li>
 <li><h2>Launch</h2><p>Start JellyBridge from your app menu, or run <code>jellybridge</code> in a terminal.</p></li>
 <li><h2>Connect</h2><p>Enter your Jellyfin server's address and sign in. See <a href="/docs/connecting">Connecting to your server</a>.</p></li>
 <li><h2>Enjoy</h2><p>Browse and play your media with native performance. <a href="/docs/basic-usage">Basic usage</a> shows you around.</p></li>
@@ -453,26 +422,10 @@ pub static DOCS: &[Doc] = &[
         slug: "installation",
         group: Group::GettingStarted,
         title: "Installation",
-        seo_title: "Install JellyBridge on Linux, Windows, macOS",
-        description: "How to install JellyBridge on Ubuntu, Debian, Fedora, openSUSE, Arch, any Linux via AppImage, Windows 10 \
-                      and 11, and macOS. Every package includes its own player.",
-        summary: "Pick the file for your system. Every package includes everything playback needs: you do not need to install mpv or FFmpeg.",
-        body: r#"<div class="table-wrap" tabindex="0" role="region" aria-label="Packages and how to install them"><table>
-<thead><tr><th scope="col">System</th><th scope="col">File</th><th scope="col">How to install</th></tr></thead>
-<tbody>
-<tr><td>Ubuntu 22.04+, Debian 12+, Linux Mint, Pop!_OS, elementary OS</td><td><code>jellybridge_&lt;version&gt;_amd64.deb</code></td><td>Open it with the Software app, or <code>sudo apt install ./jellybridge_*_amd64.deb</code></td></tr>
-<tr><td>Fedora, openSUSE</td><td><code>jellybridge-&lt;version&gt;-1.x86_64.rpm</code></td><td><code>sudo dnf install ./jellybridge-*.rpm</code> or <code>sudo zypper install ./jellybridge-*.rpm</code></td></tr>
-<tr><td>Arch, Manjaro, EndeavourOS</td><td><code>jellybridge-&lt;version&gt;-1-x86_64.pkg.tar.zst</code></td><td><code>sudo pacman -U jellybridge-*.pkg.tar.zst</code> (uses Arch's own mpv)</td></tr>
-<tr><td>Any other Linux (glibc 2.35+)</td><td><code>JellyBridge-&lt;version&gt;-x86_64.AppImage</code></td><td>Make it executable and run it</td></tr>
-<tr><td>Linux, without root</td><td><code>jellybridge-&lt;version&gt;-x86_64.tar.gz</code></td><td>Unpack and run <code>./install.sh</code> (installs to <code>~/.local</code>)</td></tr>
-<tr><td>Windows 10 and 11</td><td><code>JellyBridge-&lt;version&gt;-setup.exe</code></td><td>Run it. Installs for your user only, no administrator prompt</td></tr>
-<tr><td>Windows, no install</td><td><code>JellyBridge-&lt;version&gt;-portable.zip</code></td><td>Unpack anywhere and run <code>jellybridge.exe</code></td></tr>
-<tr><td>macOS 14+ on Apple silicon</td><td><code>JellyBridge-&lt;version&gt;-macos-arm64.dmg</code></td><td>Open it and drag JellyBridge to Applications</td></tr>
-<tr><td>macOS 15+ on Intel</td><td><code>JellyBridge-&lt;version&gt;-macos-x86_64.dmg</code></td><td>Open it and drag JellyBridge to Applications</td></tr>
-</tbody></table></div>
-<p>Each package was installed and tested on Ubuntu, Debian, Fedora, openSUSE, Mint, Pop!_OS, elementary, Manjaro, EndeavourOS, Windows 10 and Windows 11. The macOS builds are signed and notarized by Apple.</p>
-<h2>Uninstalling</h2>
-<p>Remove JellyBridge like any other app: with your package manager, from Windows' Installed apps, or by moving it out of Applications on macOS. Your sign-in and settings stay in place, so a reinstall keeps you signed in; <a href="/docs/file-locations">File locations</a> lists them if you want to remove them too.</p>"#,
+        seo_title: "Install JellyBridge on Linux",
+        description: "Install JellyBridge on Linux with Snap, Flatpak, AppImage or your package manager. Verify downloads and find build instructions for Windows and macOS.",
+        summary: "Choose one method for your x86-64 Linux desktop. Snap and Flatpak include the player and codecs. Windows and macOS builds are available from source.",
+        body: include_str!("../templates/installation.html"),
     },
     Doc {
         slug: "first-launch",
@@ -482,7 +435,7 @@ pub static DOCS: &[Doc] = &[
         description: "What happens the first time you start JellyBridge: where to find it, what it checks, and what to do if it \
                       will not start on your graphics driver.",
         summary: "Start JellyBridge from your app menu. The first screen asks for your server.",
-        body: r#"<p>The packages add JellyBridge to your app menu (Start menu on Windows, Applications on macOS). From a terminal, run <code>jellybridge</code>.</p>
+        body: r#"<p>Open JellyBridge from your app menu. For a native Linux package, run <code>jellybridge</code> in a terminal. For Flatpak, run <code>flatpak run co.oddbench.JellyBridge</code>. If you downloaded the AppImage, open the executable file.</p>
 <p>On the first start there is nothing to set up: JellyBridge opens straight on the server screen. After you sign in once, later launches go directly to your Home screen and show it about a tenth of a second after the window opens, from the copy saved last time, while the server's latest version loads.</p>
 <h2>If it will not start</h2>
 <p>JellyBridge needs a graphics driver with OpenGL 2.0 or newer. If yours lacks it, JellyBridge shows a message saying so; install or update the driver. Started from a terminal, it prints the reason there too.</p>"#,
@@ -656,22 +609,28 @@ pub static DOCS: &[Doc] = &[
         title: "Building from source",
         seo_title: "Build JellyBridge from source",
         description: "Build and run JellyBridge from source with Rust and libmpv, run the tests, and build the release packages \
-                      for Linux, Windows and macOS in containers.",
-        summary: "You need rustup and, to play media, libmpv from your system's mpv package.",
-        body: r#"<p>Install <a href="https://rustup.rs">rustup</a>; the toolchain version is pinned by <code>rust-toolchain.toml</code>. For playback, install libmpv: <code>sudo apt install libmpv-dev</code>, <code>sudo pacman -S mpv</code> or <code>brew install mpv</code>. Browsing works without it; it is loaded on the first play.</p>
+                      for Linux, Windows and macOS.",
+        summary: "Use the Linux or macOS development environment below, or build the Windows installer in a container.",
+        body: r#"<p>Install <a href="https://rustup.rs">rustup</a> and use the toolchain pinned in <code>rust-toolchain.toml</code>. For playback, install libmpv with <code>sudo apt install libmpv-dev</code>, <code>sudo pacman -S mpv</code> or <code>brew install mpv</code>. JellyBridge loads it when you start playback.</p>
 <p>Run every cargo command through <code>scripts/cargo-env.sh</code>, which pins the toolchain and points the build at libmpv:</p>
 <pre><code>git clone https://github.com/oddbench-co/jellybridge
 cd jellybridge
 scripts/cargo-env.sh run --release                                  # run the app
 scripts/cargo-env.sh test --locked                                  # tests
 scripts/cargo-env.sh clippy --all-targets --locked -- -D warnings   # lint</code></pre>
-<h2>Packages</h2>
-<p>The release packages are built in throwaway containers (podman or docker), so nothing is installed on your machine:</p>
-<pre><code>scripts/build-linux.sh      # portable bundle with libmpv and codecs
-scripts/package-linux.sh    # .deb, .rpm, AppImage, tarball and Arch package
-scripts/build-windows.sh    # setup.exe and portable zip
-scripts/package-macos.sh    # on a Mac: .app and .dmg for its CPU</code></pre>
-<p>The first <code>build-linux.sh</code> compiles mpv, FFmpeg, dav1d, libass, libplacebo and libva from source (about 15 minutes, cached afterwards).</p>"#,
+<h2>Linux packages</h2>
+<p>Use Podman or Docker to build the portable bundle and package it for Linux.</p>
+<pre><code>scripts/build-linux.sh
+scripts/package-linux.sh        # DEB, RPM, Flatpak, AppImage, tarball and Arch
+scripts/package-linux.sh snap xbps  # optional Snap and Void Linux packages</code></pre>
+<h2 id="windows">Windows</h2>
+<p>On a Linux host with Podman or Docker, run the cross-build script from the repository root. It builds a 64-bit installer and portable ZIP for Windows 10 and 11.</p>
+<pre><code>scripts/build-windows.sh</code></pre>
+<h2 id="macos">macOS</h2>
+<p>On the target Mac, install rustup and the Homebrew dependencies, then build an app and disk image for that Mac’s processor.</p>
+<pre><code>brew install mpv dylibbundler
+scripts/package-macos.sh</code></pre>
+<p>Without a developer signing identity, the build is intended for use on the Mac that built it.</p>"#,
     },
     Doc {
         slug: "contributing",

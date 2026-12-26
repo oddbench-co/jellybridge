@@ -2,7 +2,9 @@
 
 <p align="center">
   A fast, native desktop client for <a href="https://jellyfin.org">Jellyfin</a>, with a built-in mpv player.<br>
-  Linux, Windows and macOS. Open source under <a href="LICENSE">GPL-3.0-or-later</a>.<br>
+  <a href="https://jellybridge.oddbench.co/download">Download for Linux</a> ·
+  <a href="https://jellybridge.oddbench.co/docs/building-from-source">Build for Windows or macOS</a> ·
+  <a href="LICENSE">GPL-3.0-or-later</a><br>
   <a href="https://jellybridge.oddbench.co">jellybridge.oddbench.co</a>
 </p>
 
@@ -78,17 +80,17 @@ and Homebrew. To install for your user with Flatpak, run
 flatpak install --user --from https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/jellybridge.flatpakref
 ```
 
-For a direct download, choose a file from the
-[Releases page](https://github.com/oddbench-co/jellybridge/releases).
-Version 0.1.0 is for x86-64 Linux. Windows and macOS builds are available
-from source.
+For a direct download, choose a file on the
+[download page](https://jellybridge.oddbench.co/download#files) and
+[verify the file](docs/INSTALL-LINUX.md#direct-downloads). Version 0.1.0
+is for x86-64 Linux. Windows and macOS builds are available from source.
 
 | System | File | How to install |
 | --- | --- | --- |
 | Linux with Flatpak | `JellyBridge-<version>-x86_64.flatpak` | `flatpak install --user ./JellyBridge-*.flatpak` |
-| Ubuntu 22.04+, Debian 12+, Linux Mint, Pop!_OS, elementary OS | `jellybridge_<version>_amd64.deb` | Open it with the Software app, or `sudo apt install ./jellybridge_*_amd64.deb` |
-| Fedora, openSUSE | `jellybridge-<version>-1.x86_64.rpm` | `sudo dnf install ./jellybridge-*.rpm` or `sudo zypper install ./jellybridge-*.rpm` |
-| Arch, Manjaro, EndeavourOS | `jellybridge-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U jellybridge-*.pkg.tar.zst` (uses Arch's own mpv) |
+| Ubuntu 22.04+, Debian 12+, Linux Mint, Pop!_OS, elementary OS | `jellybridge_<version>-<revision>_amd64.deb` | Open it with the Software app, or `sudo apt install ./jellybridge_*_amd64.deb` |
+| Fedora, openSUSE | `jellybridge-<version>-<revision>.x86_64.rpm` | `sudo dnf install ./jellybridge-*.rpm` or `sudo zypper install ./jellybridge-*.rpm` |
+| Arch, Manjaro, EndeavourOS | `jellybridge-<version>-<revision>-x86_64.pkg.tar.zst` | `sudo pacman -U jellybridge-*.pkg.tar.zst` (uses Arch's own mpv) |
 | Other Linux desktops (glibc 2.35+) | [AppImage with X11 support](docs/INSTALL-LINUX.md#appimage) | Verify the download, make it executable and run it |
 | Linux, without root | `jellybridge-<version>-x86_64.tar.gz` | Unpack and run `./install.sh` (installs to `~/.local`) |
 

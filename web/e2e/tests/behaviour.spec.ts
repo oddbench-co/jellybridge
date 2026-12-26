@@ -15,12 +15,18 @@ test.describe("download button picks the visitor's system", () => {
       const page = await context.newPage();
       await page.goto("/");
       const button = page.locator("[data-os-download]");
-      await expect(button).toHaveText(`Download for ${s.label}`);
+      await expect(button).toHaveText(`${s.os === "linux" ? "Download" : "Build"} for ${s.label}`);
       await expect(button).toHaveAttribute("href", `/download#${s.os}`);
       await button.click();
       await expect(page).toHaveURL(new RegExp(`/download#${s.os}$`));
       await expect(page.locator(`#${s.os} .platform__yours`)).toBeVisible();
       await expect(page.locator(".platform__yours:visible")).toHaveCount(1);
+      if (s.os !== "linux") {
+        const build = page.locator(`#${s.os} a`);
+        await expect(build).toHaveAttribute("href", `/docs/building-from-source#${s.os}`);
+        await build.click();
+        await expect(page.locator(`h2#${s.os}`)).toBeInViewport();
+      }
       await context.close();
     });
   }

@@ -1,14 +1,13 @@
 # JellyBridge website
 
-The site at **https://jellybridge.oddbench.co**: Home, Features, Screenshots, Download, Docs, FAQ, Privacy
-and About. The visual reference is `design.png`.
+The site at **https://jellybridge.oddbench.co** includes the download page, installation guide,
+product pages, FAQ and privacy information. The visual reference is `design.png`.
 
 Rust (axum + askama), server-rendered. All content is compiled in, so every page is rendered and
 brotli/gzip-compressed once at startup (~150 ms); a request only picks prepared bytes (~0.2 ms, ~25 MB
 RSS). Static files are embedded by `build.rs` with content-hashed URLs and served as immutable. One
-small same-origin script (`static/js/site.js`, 1.4 KB) adds the "Download for <your system>" button, the
-FAQ filter and the carousel arrows; every page works without it. The CSP allows no inline code and
-nothing from other origins.
+small same-origin script (`static/js/site.js`) points the home page button to the visitor’s Linux
+download or source build, filters the FAQ and adds carousel arrows. Every page works without it.
 
 This is its own cargo workspace: the app's workspace at the repository root does not build it.
 
@@ -23,7 +22,7 @@ e2e/run.sh                        # end-to-end and visual tests (below)
 
 | Path | What |
 | --- | --- |
-| `src/content.rs` | Every word on the site: features, downloads, FAQ, docs pages. Facts come from the repository's README and docs |
+| `src/content.rs` | Feature copy, package URLs, FAQ and documentation. The installation article lives in `templates/installation.html` |
 | `src/pages.rs` | Template structs, SEO metadata and JSON-LD; renders the whole site at startup |
 | `src/assets.rs`, `build.rs` | Embedded assets, precompressed responses, ETag/304 |
 | `templates/` | askama templates (`base.html` layout, one per page) |
@@ -33,13 +32,24 @@ e2e/run.sh                        # end-to-end and visual tests (below)
 | `static/img/mountains.svg` | About page landscape (`tools/landscape.py`) |
 | `static/img/og.jpg` | Social preview card, 1200x630 (`node tools/og.mjs` with the site running). Retake it if the hero changes |
 
-**Releasing a version of the app:** set `VERSION` in `src/content.rs` and, once the GitHub release is
-published, `RELEASED = true`. Until then the Download page says the release is being prepared and links
-to the Releases page; afterwards every package links straight to its file.
+## Publishing downloads
+
+Keep the last public version on the site while preparing a release. Once the GitHub assets and
+signed repositories are live, set `VERSION`, the native package `REVISION` and the sitemap date
+`UPDATED` in `src/content.rs`. Check the URLs in `linux_packages()`. The Flatpak bundle and tarball
+come from the GitHub release. The other files come from the signed package branch. Update the
+[verification guide](../docs/INSTALL-LINUX.md#direct-downloads) for the corresponding checksums.
+
+Windows and macOS appear in `SOURCE_PLATFORMS` until installers ship. When adding a platform,
+check the home page links, OS detection in `static/js/site.js`, structured data in `src/pages.rs`,
+the installation guide in `templates/installation.html` and the browser tests. Review the updated
+screenshots before deploying.
+
+## Editing content
 
 **Adding a FAQ entry or a doc page:** append to `FAQS` or `DOCS` in `src/content.rs`. Doc pages are
 grouped in the sidebar by `Group`, appear in the sitemap and get previous/next links automatically. The
-tests check title (≤ 60 characters) and description (110–165) lengths, so search results show them whole.
+tests check title (≤ 60 characters) and description (110–160) lengths, so search results show them whole.
 
 ## End-to-end and visual tests
 
@@ -63,11 +73,8 @@ The HTML report is written to `e2e/report/`.
 
 ## Deploy
 
-Runs on the Oddbench production server (one k3s node at IONOS, 212.132.117.42), app `jellybridge-site` in
-the namespace `jellybridge`. Cloudflare proxies `jellybridge.oddbench.co`. This repository holds no
-Kubernetes files: the whole configuration (image, env, probes, resources, ingress host) lives in the private
-infra repository `oddbench-co/infra` under `apps/jellybridge-site/values.yaml`, with `docs/BOOTSTRAP.md`
-there as the reference, and Argo CD applies it by itself.
+Cloudflare proxies `jellybridge.oddbench.co`. Argo CD applies the production configuration from
+the private infrastructure repository. Keep deployment credentials and production values there.
 
 - **Release:** push to `main` (a change under `web/`; documentation and `web/tools/` do not start a
   build). The "Website" workflow (`.github/workflows/site.yml`) runs the tests and the e2e suite and builds

@@ -4,7 +4,7 @@
 use crate::assets::Prepared;
 use crate::content::{
     self, ABOUT, DOCS, Doc, FAQS, FEATURE_LIST, FEATURES, Faq, Feature, Group, HIGHLIGHTS,
-    Highlight, PLATFORMS, PRIVACY, Platform, Point, REQUIREMENTS, SCREENSHOTS, Screenshot,
+    Highlight, PRIVACY, Package, Point, SCREENSHOTS, SOURCE_PLATFORMS, Screenshot, SourcePlatform,
 };
 use askama::Template;
 use axum::http::StatusCode;
@@ -105,24 +105,13 @@ fn text(html: &str) -> String {
         .replace("&amp;", "&")
 }
 
-pub struct Link {
-    pub label: &'static str,
-    pub note: &'static str,
-    pub href: String,
-}
-
-pub struct PlatformView {
-    pub p: &'static Platform,
-    pub links: Vec<Link>,
-}
-
 #[derive(Template)]
 #[template(path = "home.html")]
 struct HomePage {
     head: Head,
     highlights: &'static [Highlight],
     features: &'static [Feature],
-    platforms: &'static [Platform],
+    sources: &'static [SourcePlatform],
 }
 
 #[derive(Template)]
@@ -145,9 +134,8 @@ struct ScreenshotsPage {
 struct DownloadPage {
     head: Head,
     version: &'static str,
-    released: bool,
-    platforms: Vec<PlatformView>,
-    requirements: &'static [&'static str],
+    sources: &'static [SourcePlatform],
+    packages: [Package; 6],
 }
 
 pub struct NavGroup {
@@ -212,7 +200,7 @@ fn html(t: &impl Template) -> Prepared {
 }
 
 impl Site {
-    pub fn build(site_url: &'static str, integrations: Integrations, released: bool) -> Site {
+    pub fn build(site_url: &'static str, integrations: Integrations) -> Site {
         let head = |title: &str, description: &str, path: &str, nav: &'static str| Head {
             title: title.to_string(),
             description: description.to_string(),
@@ -225,11 +213,9 @@ impl Site {
         };
         let org = r#"{"@type":"Organization","name":"Oddbench","url":"https://oddbench.co/"}"#;
         let app = |description: &str| {
-            let os: Vec<&str> = PLATFORMS.iter().map(|p| p.name).collect();
             format!(
-                r#"{{"@type":"SoftwareApplication","@id":"{site_url}/#app","name":"JellyBridge","url":"{site_url}/","description":{},"applicationCategory":"MultimediaApplication","operatingSystem":{},"softwareVersion":"{}","license":"https://www.gnu.org/licenses/gpl-3.0.html","isAccessibleForFree":true,"offers":{{"@type":"Offer","price":"0","priceCurrency":"EUR"}},"downloadUrl":"{site_url}/download","screenshot":{},"codeRepository":"{}","publisher":{org}}}"#,
+                r#"{{"@type":"SoftwareApplication","@id":"{site_url}/#app","name":"JellyBridge","url":"{site_url}/","description":{},"applicationCategory":"MultimediaApplication","operatingSystem":"Linux","processorRequirements":"x86-64","softwareVersion":"{}","license":"https://www.gnu.org/licenses/gpl-3.0.html","isAccessibleForFree":true,"offers":{{"@type":"Offer","price":"0","priceCurrency":"EUR"}},"downloadUrl":"{site_url}/download","screenshot":{},"sameAs":"{}","publisher":{org}}}"#,
                 js(description),
-                js(&os.join(", ")),
                 content::VERSION,
                 js(&format!("{site_url}{}", screen("home", 1280))),
                 content::REPO,
@@ -249,8 +235,7 @@ impl Site {
 
         let mut h = head(
             "JellyBridge: native desktop client for Jellyfin",
-            "JellyBridge is a fast, free and open source Jellyfin desktop app for Linux, Windows and macOS. The familiar \
-             interface, with direct play through mpv.",
+            "Play your Jellyfin library with JellyBridge, a free, open source desktop client with native mpv playback. Download for Linux or build for Windows and macOS.",
             "/",
             "home",
         );
@@ -262,7 +247,7 @@ impl Site {
             head: h,
             highlights: HIGHLIGHTS,
             features: FEATURES,
-            platforms: PLATFORMS,
+            sources: SOURCE_PLATFORMS,
         });
 
         let features = html(&FeaturesPage {
@@ -289,9 +274,8 @@ impl Site {
         });
 
         let mut h = head(
-            "Download JellyBridge for Linux, Windows and macOS",
-            "Download JellyBridge, the native Jellyfin client: .deb, .rpm, AppImage, Arch, Windows installer and \
-             portable zip, and signed macOS builds. Free and open source.",
+            "Download JellyBridge for Linux",
+            "Get the open source Jellyfin player for x86-64 Linux. Install from the Snap Store or Flatpak, or download the AppImage, DEB, RPM or Arch package.",
             "/download",
             "download",
         );
@@ -300,42 +284,17 @@ impl Site {
             app(&h.description),
             breadcrumbs(&[("JellyBridge", "/"), ("Download", "/download")])
         ));
-        let platforms = PLATFORMS
-            .iter()
-            .map(|p| PlatformView {
-                p,
-                links: p
-                    .packages
-                    .iter()
-                    .map(|pkg| Link {
-                        label: pkg.label,
-                        note: pkg.note,
-                        href: if released {
-                            format!(
-                                "{}/download/v{}/{}",
-                                content::RELEASES,
-                                content::VERSION,
-                                pkg.file.replace("{v}", content::VERSION)
-                            )
-                        } else {
-                            content::RELEASES.into()
-                        },
-                    })
-                    .collect(),
-            })
-            .collect();
         let download = html(&DownloadPage {
             head: h,
             version: content::VERSION,
-            released,
-            platforms,
-            requirements: REQUIREMENTS,
+            sources: SOURCE_PLATFORMS,
+            packages: content::linux_packages(),
         });
 
         let mut h = head(
             "JellyBridge FAQ: questions and answers",
             "Answers about JellyBridge: how it differs from Jellyfin Media Player, direct play, supported platforms, \
-             privacy, settings, pricing and the first release.",
+             privacy, settings, licensing and Linux updates.",
             "/faq",
             "none",
         );

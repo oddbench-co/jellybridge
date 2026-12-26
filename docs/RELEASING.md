@@ -33,6 +33,10 @@ so nothing is public until you publish it.
    Check both jobs in Actions. The AUR job runs when its key is configured.
    See [automatic publishing](PUBLISHING.md#automatic-publishing) for checks
    and retries. The same workflow handles locally prepared Linux releases.
+5. After the signed package indexes are live, update the
+   [website release details](../web/README.md#publishing-downloads). Check
+   the public download URLs and match each package to its checksum file.
+   The Website workflow deploys changes to the site independently of the app release.
 
 A failed build can be rerun from the Actions tab. To build again from a fixed
 commit, delete the draft release and the tag (`git push --delete origin

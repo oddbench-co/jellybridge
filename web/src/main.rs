@@ -71,7 +71,7 @@ async fn main() {
     };
 
     let started = std::time::Instant::now();
-    let app = app(site_url, integrations, content::RELEASED);
+    let app = app(site_url, integrations);
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "site prepared"
@@ -104,8 +104,8 @@ async fn main() {
 
 type S = State<Arc<Site>>;
 
-fn app(site_url: &'static str, integrations: Integrations, released: bool) -> Router {
-    let site = Arc::new(Site::build(site_url, integrations, released));
+fn app(site_url: &'static str, integrations: Integrations) -> Router {
+    let site = Arc::new(Site::build(site_url, integrations));
     let csp = csp(&integrations);
 
     let mut router = Router::new()
@@ -262,7 +262,6 @@ mod tests {
                 ahrefs: Some("a-token"),
                 ahrefs_analytics: Some("k/e+y"),
             },
-            false,
         )
     }
 
@@ -326,29 +325,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_links_follow_the_release_state() {
-        let (_, _, before) = get(&test_app(), "/download", &[]).await;
-        assert!(
-            !before.contains("/releases/download/"),
-            "no file links before the release"
-        );
-        assert!(before.contains("Pre-release"));
-
-        let released = app(SITE, Integrations::default(), true);
-        let (_, _, after) = get(&released, "/download", &[]).await;
-        for p in content::PLATFORMS {
-            for pkg in p.packages {
-                let file = pkg.file.replace("{v}", content::VERSION);
-                assert!(
-                    after.contains(&format!(
-                        "/releases/download/v{}/{file}\"",
-                        content::VERSION
-                    )),
-                    "links {file}"
-                );
-            }
+    async fn download_offers_only_published_linux_packages() {
+        let app = test_app();
+        let (_, _, page) = get(&app, "/download", &[]).await;
+        for pkg in content::linux_packages() {
+            assert!(
+                page.contains(&format!("href=\"{}\"", pkg.href)),
+                "missing {}",
+                pkg.label
+            );
         }
-        assert!(!after.contains("Pre-release"));
+        for link in [
+            "https://snapcraft.io/jellybridge",
+            "https://copr.fedorainfracloud.org/coprs/oddbench/jellybridge/",
+            "/linux-packages/jellybridge.flatpakref",
+            "/appimage/JellyBridge-x86_64.AppImage",
+            "/docs/building-from-source#windows",
+            "/docs/building-from-source#macos",
+        ] {
+            assert!(page.contains(link), "missing {link}");
+        }
+        for unavailable in ["Pre-release", "coming soon", ".exe", ".zip", ".dmg", "{v}"] {
+            assert!(!page.contains(unavailable), "unexpected {unavailable}");
+        }
+        let (_, _, guide) = get(&app, "/docs/installation", &[]).await;
+        for method in [
+            "Snap Store",
+            "Flatpak",
+            "APT",
+            "DNF",
+            "Zypper",
+            "pacman",
+            "COPR",
+            "XBPS",
+            "Portage",
+            "Pacstall",
+            "deb-get",
+            "Nix",
+            "Homebrew",
+            "Zero Install",
+        ] {
+            assert!(guide.contains(method), "missing {method}");
+        }
     }
 
     #[tokio::test]
@@ -427,7 +445,7 @@ mod tests {
                 "{path}: title {title:?} is not unique"
             );
             assert!(
-                (110..=165).contains(&description.chars().count()),
+                (110..=160).contains(&description.chars().count()),
                 "{path}: description is {} characters",
                 description.chars().count()
             );
@@ -474,7 +492,7 @@ mod tests {
                 "{path}: ahrefs tag"
             );
         }
-        let plain = super::app(SITE, Integrations::default(), false);
+        let plain = super::app(SITE, Integrations::default());
         let (_, headers, html) = get(&plain, "/", &[]).await;
         assert!(
             !html.contains("site-verification"),
