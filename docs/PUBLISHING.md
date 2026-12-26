@@ -92,6 +92,41 @@ their versions against `rust/app/Cargo.toml`.
 | `packaging/arch/PKGBUILD`, `packaging/arch/PKGBUILD-bin` | `pkgver` |
 | `packaging/copr/jellybridge.spec` | `Version` (add a `%changelog` entry too) |
 
+## Credential renewal
+
+Two user timers on the maintainer's Linux desktop check the expiry dates
+hourly. They run a separately installed copy of the renewal helper outside
+the checkout. They need a running user session and a signed-in GitHub CLI
+with permission to update the two environments and run **Publish**.
+
+- COPR renewal starts 45 days before expiry. The helper uses the COPR token
+  API, saves the replacement encrypted with `systemd-creds --user`, checks
+  build permission and updates all three environment secrets. A pending
+  replacement survives an interrupted GitHub update.
+- Snap renewal starts 60 days before expiry. When Chromium is active the
+  helper opens a tab in the current browser and selects Ubuntu SSO with Orca.
+  Complete the sign-in in that tab if Ubuntu One requests it. The helper
+  checks the account, permissions, stable channel and JellyBridge access
+  before replacing the exported credential. It retries on a later day.
+
+After each rotation, the helper runs **Publish** in verification mode for the
+affected store. The desktop reports failures. The Monday
+[expiry check](../.github/workflows/store-credentials.yml) independently
+fails when either date is missing or within 21 days. It only reads the
+repository variables `COPR_EXPIRES` and `SNAP_STORE_EXPIRES` (UTC dates in
+`YYYY-MM-DD` format).
+
+Check the timers and recent results on the configured desktop with
+
+```bash
+systemctl --user list-timers 'jellybridge-renew@*'
+journalctl --user -u jellybridge-renew@copr -u jellybridge-renew@snap -n 20
+```
+
+The manual steps below are for recovery. Before replacing credentials by
+hand, pause the relevant timer and resync its local state and GitHub expiry
+date before restarting it. Generating a COPR token invalidates the old one.
+
 ## Snap Store
 
 `snap/snapcraft.yaml` wraps `target/linux/bundle` (the output of
