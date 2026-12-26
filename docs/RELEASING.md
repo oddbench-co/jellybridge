@@ -28,9 +28,11 @@ so nothing is public until you publish it.
    builds the Linux media libraries and takes longer). It fails at once if
    the tag does not match the version in `Cargo.toml`.
 4. Open the draft on the Releases page, check the files and the generated
-   notes, and publish it. Publishing starts the **Publish** workflow, which
-   sends the release to the Snap Store, the AUR and Fedora COPR; what each
-   channel needs is in [PUBLISHING.md](PUBLISHING.md).
+   notes, and publish it as the latest stable release. The **Publish** workflow
+   then uploads the snap to `latest/stable` and starts a Fedora COPR build.
+   Check both jobs in Actions. The AUR job runs when its key is configured.
+   See [automatic publishing](PUBLISHING.md#automatic-publishing) for checks
+   and retries. The same workflow handles locally prepared Linux releases.
 
 A failed build can be rerun from the Actions tab. To build again from a fixed
 commit, delete the draft release and the tag (`git push --delete origin

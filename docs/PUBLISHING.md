@@ -52,16 +52,39 @@ access and review. A successful build alone does not establish a listing.
 | Snap Store | `sudo snap install jellybridge` | the portable bundle (bundled LGPL libmpv) in a strict snap | `publish.yml` → Snap Store, stable channel |
 | AUR `jellybridge` | `yay -S jellybridge` | built from source against Arch's mpv | `publish.yml` → `scripts/aur.sh` |
 | AUR `jellybridge-bin` | `yay -S jellybridge-bin` | the portable bundle, installs in seconds | same |
-| Fedora COPR | `sudo dnf copr enable oddbench/jellybridge && sudo dnf install jellybridge` | built from source against Fedora's mpv | `publish.yml` → `scripts/copr.sh` |
+| Fedora COPR | `sudo dnf copr enable oddbench/jellybridge && sudo dnf install jellybridge` | built from source against Fedora's mpv | `publish.yml` → COPR build from the tagged spec |
 | AppImage | download, make executable | the portable bundle; updates itself with AppImageUpdate | `release.yml` (`.AppImage` + `.zsync`) |
 | Flathub | `flatpak install flathub co.oddbench.JellyBridge` | built from source on Flathub's builders | a manifest you write and submit by hand (below) |
 
-`publish.yml` runs when a release is published and can be rerun for a tag
-from the Actions tab (choose the channels). A channel whose secrets are not
-set is skipped with a notice, so it is safe to publish before every account
-exists. Every channel reads its version from a file in the repository, and
-`release.yml` refuses to build when one of them disagrees with
-`rust/app/Cargo.toml`:
+## Automatic publishing
+
+Publishing a stable GitHub release runs [Publish](../.github/workflows/publish.yml).
+The workflow accepts the latest public `vMAJOR.MINOR.PATCH` release. Drafts,
+prereleases and tag pushes alone do not publish to either store. Use a
+maintainer account to publish the release on GitHub. Events created by the
+workflow's own `GITHUB_TOKEN` do not start another workflow.
+
+The Snap Store and COPR jobs run independently. Missing credentials fail the
+affected job. A rerun skips a version already on Snap's stable channel or
+in the latest successful COPR build. AUR publication remains optional and
+is skipped when its SSH key is absent.
+
+After rotating credentials, run a read-only check from the repository root.
+It checks both stores against the current release and skips the AUR.
+
+```bash
+gh workflow run publish.yml --ref main \
+  -f tag="$(gh release view --json tagName --jq .tagName)" \
+  -f channels=snap,copr -f verify_only=true
+```
+
+Manual runs default to verification. To retry a failed publication, choose
+the affected channel under **Actions → Publish → Run workflow** on `main`
+and uncheck **Check release files and store access without publishing**.
+Automatic runs publish without this manual step.
+
+Before tagging, update the following files. The Release workflow checks
+their versions against `rust/app/Cargo.toml`.
 
 | File | Field |
 | --- | --- |
@@ -81,24 +104,27 @@ extension: `network`, `audio-playback`, `opengl`, `wayland`/`x11`,
 video plays). No `home` access: the app streams from the server and keeps
 its config and cache in its own snap directory.
 
-One-time setup:
+The job checks the snap against `SHA256SUMS.txt` and verifies the name,
+version, amd64 architecture and `GPL-3.0-or-later` license. It checks the
+current stable version before uploading and confirms the version afterwards.
 
-1. Create an Ubuntu One account and install snapcraft on any machine
-   (`sudo snap install snapcraft --classic`).
-2. Register the name: `snapcraft login`, then `snapcraft register jellybridge`.
-3. Export store credentials limited to this snap and add them as the
-   repository secret `SNAPCRAFT_STORE_CREDENTIALS`:
+The registered snap uses a scoped login in the `snap-store` GitHub environment.
+To rotate it, use Snapcraft 8.14.5 with Candid, matching the pinned Canonical
+image in the workflow. Run these commands from the repository root on Linux
+and complete the Ubuntu One sign-in in the browser.
 
-   ```bash
-   snapcraft export-login --snaps=jellybridge \
-     --acls package_access,package_push,package_update,package_release \
-     --expires 2027-12-31 exported.txt
-   # paste the content of exported.txt into the secret, then delete the file
-   ```
-
-4. On the snap's store page (Listing), add the screenshots from
-   `docs/screenshots/` and the website link; the name, summary, description
-   and icon come from the snap itself.
+```bash
+(
+  set -eu
+  umask 077
+  private=$(mktemp -d)
+  trap 'rm -f "$private/login" && rmdir "$private"' EXIT
+  SNAPCRAFT_STORE_AUTH=candid snapcraft export-login --snaps jellybridge --channels stable \
+    --acls package_access,package_push,package_update,package_release \
+    --expires "$(date -u -d '+1 year' +%FT%TZ)" "$private/login"
+  gh secret set --env snap-store SNAPCRAFT_STORE_CREDENTIALS < "$private/login"
+)
+```
 
 The first upload goes through the store's automatic review (interfaces used
 are all auto-connected ones, so no manual review is expected). Later
@@ -159,13 +185,15 @@ One-time setup:
    chroots `fedora-<current>-x86_64`, `fedora-<current-1>-x86_64` and
    `fedora-rawhide-x86_64`. Description and instructions can repeat the RPM
    Fusion note from the spec.
-2. On https://copr.fedorainfracloud.org/api/ copy the three values of the
-   generated config into the secrets `COPR_LOGIN`, `COPR_USERNAME` and
-   `COPR_TOKEN` (the token expires after 180 days; the API page shows when).
+2. Copy the three values from the [COPR API page](https://copr.fedorainfracloud.org/api/)
+   into the `fedora-copr` environment secrets `COPR_LOGIN`, `COPR_USERNAME`
+   and `COPR_TOKEN`. Rotate them together before the expiry shown on the page.
 
-The publish job builds the SRPM in a Fedora container and submits it with
-`copr-cli`, waiting for COPR's build so a failure shows in the workflow. By
-hand: `scripts/copr.sh submit 0.1.0 /tmp/copr` on Fedora.
+The job checks the spec's name, version and license and the availability of
+the vendored crates. It checks build permission with COPR, submits the spec
+URL pinned to the release commit and waits for COPR to finish. COPR builds
+the source RPM and binary packages. For a manual build from a local checkout,
+run `scripts/copr.sh submit 0.1.0 /tmp/copr` on Fedora with the desired version.
 
 ## AppImage
 
@@ -230,8 +258,12 @@ So the manifest and the submission are yours to write. What it needs:
 
 ## Secrets
 
-| Secret | Channel | Where it comes from |
+Under **Settings → Environments**, limit both store environments to the
+`main` branch and tags matching `v*`. Each job reads only its own environment.
+Use the [verification run](#automatic-publishing) after changing a secret.
+
+| Secret | GitHub scope | Where it comes from |
 | --- | --- | --- |
-| `SNAPCRAFT_STORE_CREDENTIALS` | Snap Store | `snapcraft export-login` |
-| `AUR_SSH_PRIVATE_KEY` | AUR | the private key whose public half is in the AUR account |
-| `COPR_LOGIN`, `COPR_USERNAME`, `COPR_TOKEN` | Fedora COPR | https://copr.fedorainfracloud.org/api/ |
+| `SNAPCRAFT_STORE_CREDENTIALS` | `snap-store` environment | `snapcraft export-login` |
+| `AUR_SSH_PRIVATE_KEY` | Repository | the private key whose public half is in the AUR account |
+| `COPR_LOGIN`, `COPR_USERNAME`, `COPR_TOKEN` | `fedora-copr` environment | https://copr.fedorainfracloud.org/api/ |
