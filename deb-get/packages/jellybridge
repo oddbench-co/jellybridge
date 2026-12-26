@@ -1,9 +1,0 @@
-DEFVER=1
-ARCHS_SUPPORTED="amd64"
-ASC_KEY_URL="https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/jellybridge.asc"
-APT_LIST_NAME="jellybridge"
-APT_REPO_URL="https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/apt/ ./"
-APT_REPO_OPTIONS="arch=amd64"
-PRETTY_NAME="JellyBridge"
-WEBSITE="https://jellybridge.oddbench.co"
-SUMMARY="Open source desktop player for Jellyfin with embedded mpv playback"
