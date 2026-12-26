@@ -32,12 +32,26 @@ pub struct ReportTarget {
     pub play_session_id: Option<String>,
 }
 
+/// The tracks in use, by Jellyfin's stream index; `None` when it is not
+/// known. They follow what playback started with and what the viewer picked,
+/// not mpv: its own selection while a file opens is not anyone's choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReportedTracks {
+    pub audio: Option<i32>,
+    /// [`NO_SUBTITLE`] when subtitles are off.
+    pub subtitle: Option<i32>,
+}
+
+/// Jellyfin's stream index for "subtitles off".
+pub const NO_SUBTITLE: i32 = -1;
+
 /// One report the caller should send.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressReport {
     pub target: ReportTarget,
     pub position_seconds: f64,
     pub paused: bool,
+    pub tracks: ReportedTracks,
 }
 
 /// Decides which mpv position events are worth a request.
@@ -59,9 +73,13 @@ impl ProgressThrottle {
         if !paused_changed && !due {
             return false;
         }
+        self.sent(now, paused);
+        true
+    }
+
+    fn sent(&mut self, now: Instant, paused: bool) {
         self.last_sent = Some(now);
         self.last_paused = Some(paused);
-        true
     }
 
     /// Clears the cadence so the next item reports its first position at once.
@@ -83,19 +101,27 @@ pub struct PlaybackReporter {
     throttle: ProgressThrottle,
     paused: bool,
     position_seconds: f64,
+    tracks: ReportedTracks,
 }
 
 impl PlaybackReporter {
     /// A new item is playing. Returns the start report to send.
-    pub fn begin(&mut self, target: ReportTarget, position_seconds: f64) -> ProgressReport {
+    pub fn begin(
+        &mut self,
+        target: ReportTarget,
+        position_seconds: f64,
+        tracks: ReportedTracks,
+    ) -> ProgressReport {
         self.target = Some(target.clone());
         self.throttle.reset();
         self.paused = false;
         self.position_seconds = position_seconds;
+        self.tracks = tracks;
         ProgressReport {
             target,
             position_seconds,
             paused: false,
+            tracks,
         }
     }
 
@@ -111,11 +137,7 @@ impl PlaybackReporter {
         if !self.throttle.should_send(now, self.paused) {
             return None;
         }
-        Some(ProgressReport {
-            target: self.target.clone()?,
-            position_seconds: self.position_seconds,
-            paused: self.paused,
-        })
+        self.report()
     }
 
     /// mpv paused or resumed. Always worth a report so other clients and the
@@ -125,10 +147,42 @@ impl PlaybackReporter {
         if !self.throttle.should_send(now, paused) {
             return None;
         }
+        self.report()
+    }
+
+    /// The viewer switched tracks. Reported at once, so that leaving a moment
+    /// later still leaves the server with the new ones.
+    pub fn note_tracks(
+        &mut self,
+        change: impl FnOnce(&mut ReportedTracks),
+        now: Instant,
+    ) -> Option<ProgressReport> {
+        change(&mut self.tracks);
+        let report = self.report()?;
+        self.throttle.sent(now, self.paused);
+        Some(report)
+    }
+
+    /// The subtitle `target` started with could not be had, so none shows.
+    /// Says nothing if something else plays by now or was picked meanwhile.
+    pub fn note_missing_subtitle(
+        &mut self,
+        target: &ReportTarget,
+        stream_index: i32,
+        now: Instant,
+    ) -> Option<ProgressReport> {
+        if self.target.as_ref() != Some(target) || self.tracks.subtitle != Some(stream_index) {
+            return None;
+        }
+        self.note_tracks(|tracks| tracks.subtitle = Some(NO_SUBTITLE), now)
+    }
+
+    fn report(&self) -> Option<ProgressReport> {
         Some(ProgressReport {
             target: self.target.clone()?,
             position_seconds: self.position_seconds,
-            paused,
+            paused: self.paused,
+            tracks: self.tracks,
         })
     }
 
@@ -162,6 +216,13 @@ mod tests {
         }
     }
 
+    fn tracks() -> ReportedTracks {
+        ReportedTracks {
+            audio: Some(1),
+            subtitle: Some(3),
+        }
+    }
+
     #[test]
     fn converts_seconds_to_ticks_and_clamps_nonsense_positions() {
         assert_eq!(position_ticks(1.0), 10_000_000);
@@ -176,7 +237,7 @@ mod tests {
     fn reports_the_first_position_then_throttles_within_the_interval() {
         let mut reporter = PlaybackReporter::default();
         let start = Instant::now();
-        reporter.begin(target(), 0.0);
+        reporter.begin(target(), 0.0, tracks());
         assert!(reporter.note_position(1.0, start).is_some());
         assert!(
             reporter
@@ -199,7 +260,7 @@ mod tests {
     fn reports_a_pause_flip_without_waiting_for_the_interval() {
         let mut reporter = PlaybackReporter::default();
         let start = Instant::now();
-        reporter.begin(target(), 0.0);
+        reporter.begin(target(), 0.0, tracks());
         assert!(reporter.note_position(1.0, start).is_some());
 
         let paused = reporter
@@ -227,7 +288,7 @@ mod tests {
         assert!(reporter.note_paused(true, start).is_none());
         assert!(reporter.finish().is_none());
 
-        reporter.begin(target(), 0.0);
+        reporter.begin(target(), 0.0, tracks());
         reporter.note_position(30.0, start);
         let (finished, position) = reporter.finish().expect("a stop must be reported");
         assert_eq!(finished, target());
@@ -245,7 +306,7 @@ mod tests {
     fn the_stop_report_carries_the_last_position_seen() {
         let mut reporter = PlaybackReporter::default();
         let start = Instant::now();
-        reporter.begin(target(), 12.0);
+        reporter.begin(target(), 12.0, tracks());
         // Positions between heartbeats are still remembered, so leaving the
         // player mid-interval commits where the user actually got to.
         reporter.note_position(41.5, start + Duration::from_secs(1));
@@ -256,16 +317,73 @@ mod tests {
     fn a_new_item_reports_its_first_position_immediately() {
         let mut reporter = PlaybackReporter::default();
         let start = Instant::now();
-        reporter.begin(target(), 0.0);
+        reporter.begin(target(), 0.0, tracks());
         assert!(reporter.note_position(1.0, start).is_some());
         reporter.finish();
 
-        reporter.begin(target(), 0.0);
+        reporter.begin(target(), 0.0, tracks());
         assert!(
             reporter
                 .note_position(1.0, start + Duration::from_secs(1))
                 .is_some(),
             "the next item must not inherit the previous item's cadence"
         );
+    }
+
+    #[test]
+    fn every_report_says_which_tracks_are_in_use() {
+        let mut reporter = PlaybackReporter::default();
+        let now = Instant::now();
+        assert_eq!(reporter.begin(target(), 0.0, tracks()).tracks, tracks());
+        // A report without them makes older servers forget the tracks.
+        let position = reporter.note_position(1.0, now).unwrap();
+        assert_eq!(position.tracks, tracks());
+        let paused = reporter.note_paused(true, now).unwrap();
+        assert_eq!(paused.tracks, tracks());
+    }
+
+    #[test]
+    fn a_switched_track_is_reported_at_once_and_counts_as_a_heartbeat() {
+        let mut reporter = PlaybackReporter::default();
+        let start = Instant::now();
+        // Nothing plays yet.
+        assert!(reporter.note_tracks(|_| {}, start).is_none());
+
+        reporter.begin(target(), 0.0, tracks());
+        reporter.note_position(1.0, start);
+        let at = start + Duration::from_secs(5);
+        let report = reporter
+            .note_tracks(|tracks| tracks.subtitle = Some(NO_SUBTITLE), at)
+            .expect("a switch must report at once");
+        let switched = ReportedTracks {
+            audio: Some(1),
+            subtitle: Some(-1),
+        };
+        assert_eq!((report.tracks, report.position_seconds), (switched, 1.0));
+        // The interval starts over, and what follows says the same.
+        assert!(
+            reporter
+                .note_position(9.0, start + PROGRESS_INTERVAL)
+                .is_none()
+        );
+        let next = reporter.note_position(15.0, at + PROGRESS_INTERVAL);
+        assert_eq!(next.expect("heartbeat").tracks, switched);
+    }
+
+    #[test]
+    fn a_subtitle_that_never_came_is_reported_as_off() {
+        let mut reporter = PlaybackReporter::default();
+        let now = Instant::now();
+        let other = ReportTarget {
+            item_id: "next".into(),
+            ..target()
+        };
+        reporter.begin(target(), 0.0, tracks());
+        // Another item plays by now, or the viewer has picked since.
+        assert!(reporter.note_missing_subtitle(&other, 3, now).is_none());
+        assert!(reporter.note_missing_subtitle(&target(), 4, now).is_none());
+        let report = reporter.note_missing_subtitle(&target(), 3, now).unwrap();
+        assert_eq!(report.tracks.subtitle, Some(NO_SUBTITLE));
+        assert_eq!(report.tracks.audio, Some(1));
     }
 }

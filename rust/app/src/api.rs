@@ -15,7 +15,8 @@ use crate::features::detail::{
 };
 use crate::features::now_playing::{MediaSegment, SegmentKind, split_adjacent};
 use crate::features::prefs::UserPrefs;
-use crate::features::progress::{ReportTarget, position_ticks};
+use crate::features::progress::{ProgressReport, ReportTarget, position_ticks};
+use crate::services::playback::{ServerTrackDefaults, is_text_subtitle_codec};
 use crate::services::session::StoredSession;
 pub use items::{Container, InfoBlock, QueueSource};
 pub use pages::{home_shelves, library_route, merge_home_shelves};
@@ -23,6 +24,9 @@ pub use pages::{home_shelves, library_route, merge_home_shelves};
 const CLIENT_NAME: &str = "JellyBridge";
 const CLIENT_VERSION: &str = "0.1.0-rust";
 const DEVICE_NAME: &str = "Desktop";
+/// Reports are sent one after another, so one the server never answers must
+/// not hold up the rest for long.
+const REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Used only if this install's own id can neither be read nor made.
 const FALLBACK_DEVICE_ID: &str = "jellybridge-rust-desktop";
 
@@ -828,14 +832,10 @@ impl JellyfinApi {
 
     /// Tells the server playback began, which makes this client the item's
     /// active session so other clients see what is playing.
-    pub async fn report_playback_start(
-        &self,
-        target: &ReportTarget,
-        position_seconds: f64,
-    ) -> Result<(), ApiError> {
+    pub async fn report_playback_start(&self, report: &ProgressReport) -> Result<(), ApiError> {
         self.report(
             "Sessions/Playing",
-            PlaybackReportBody::playing(target, position_seconds, false, None),
+            PlaybackReportBody::playing(report, None),
             "reporting playback start",
         )
         .await
@@ -843,16 +843,11 @@ impl JellyfinApi {
 
     /// Heartbeats the current position so the server's resume point tracks the
     /// player rather than only updating when playback stops.
-    pub async fn report_playback_progress(
-        &self,
-        target: &ReportTarget,
-        position_seconds: f64,
-        paused: bool,
-    ) -> Result<(), ApiError> {
-        let event = if paused { "pause" } else { "timeupdate" };
+    pub async fn report_playback_progress(&self, report: &ProgressReport) -> Result<(), ApiError> {
+        let event = if report.paused { "pause" } else { "timeupdate" };
         self.report(
             "Sessions/Playing/Progress",
-            PlaybackReportBody::playing(target, position_seconds, paused, Some(event)),
+            PlaybackReportBody::playing(report, Some(event)),
             "reporting playback progress",
         )
         .await
@@ -887,7 +882,12 @@ impl JellyfinApi {
             tracing::debug!(operation, "playback reporting disabled");
             return Ok(());
         }
-        let response = self.request(Method::POST, path)?.json(&body).send().await?;
+        let response = self
+            .request(Method::POST, path)?
+            .timeout(REPORT_TIMEOUT)
+            .json(&body)
+            .send()
+            .await?;
         check_status(response, operation)?;
         Ok(())
     }
@@ -1326,27 +1326,35 @@ struct PlaybackReportBody<'a> {
     can_seek: Option<bool>,
     #[serde(rename = "PlayMethod", skip_serializing_if = "Option::is_none")]
     play_method: Option<&'static str>,
+    /// The server remembers both for the title, and offers them again here
+    /// and in the viewer's other clients. Servers up to 10.11 forget them
+    /// when a progress report comes without.
+    #[serde(rename = "AudioStreamIndex", skip_serializing_if = "Option::is_none")]
+    audio_stream_index: Option<i32>,
+    #[serde(
+        rename = "SubtitleStreamIndex",
+        skip_serializing_if = "Option::is_none"
+    )]
+    subtitle_stream_index: Option<i32>,
     #[serde(rename = "EventName", skip_serializing_if = "Option::is_none")]
     event_name: Option<&'static str>,
 }
 
 impl<'a> PlaybackReportBody<'a> {
-    fn playing(
-        target: &'a ReportTarget,
-        position_seconds: f64,
-        paused: bool,
-        event_name: Option<&'static str>,
-    ) -> Self {
+    fn playing(report: &'a ProgressReport, event_name: Option<&'static str>) -> Self {
+        let target = &report.target;
         Self {
             item_id: &target.item_id,
             media_source_id: &target.media_source_id,
             play_session_id: target.play_session_id.as_deref(),
-            position_ticks: position_ticks(position_seconds),
-            is_paused: Some(paused),
+            position_ticks: position_ticks(report.position_seconds),
+            is_paused: Some(report.paused),
             can_seek: Some(true),
             // The proxy hands mpv the untranscoded source, so every session is
             // a direct play as far as the server is concerned.
             play_method: Some("DirectPlay"),
+            audio_stream_index: report.tracks.audio,
+            subtitle_stream_index: report.tracks.subtitle,
             event_name,
         }
     }
@@ -1360,6 +1368,8 @@ impl<'a> PlaybackReportBody<'a> {
             is_paused: None,
             can_seek: None,
             play_method: None,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
             event_name: None,
         }
     }
@@ -1568,24 +1578,20 @@ impl From<LibraryItem> for DetailItemData {
         let thumbnail = own_image(&item, "Thumb", ImageType::Thumb)
             .or_else(|| own_image(&item, "Primary", ImageType::Primary));
         let media_summary = media_summary(&item.media_streams);
-        let streams = item
-            .media_streams
+        let streams = track_streams(&item.media_streams);
+        // A title with several versions has a source for each; the item's
+        // own describes the streams listed above.
+        let server_tracks = item
+            .media_sources
             .iter()
-            .filter(|stream| {
-                stream.kind.eq_ignore_ascii_case("audio")
-                    || stream.kind.eq_ignore_ascii_case("subtitle")
-            })
-            .map(|stream| StreamData {
-                index: stream.index,
-                kind: stream.kind.clone(),
-                label: stream_label(stream),
-                language: stream.language.clone(),
-                title: stream.display_title.clone(),
-                codec: stream.codec.clone(),
-                is_default: stream.is_default,
-                is_external: stream.is_external,
-            })
-            .collect();
+            .find(|source| source.id.as_deref() == Some(item.id.as_str()))
+            .or_else(|| item.media_sources.first())
+            .map(|source| {
+                ServerTrackDefaults::new(
+                    source.default_audio_stream_index,
+                    source.default_subtitle_stream_index,
+                )
+            });
         let directors = person_names(&item.people, "Director");
         let writers = person_names(&item.people, "Writer");
         // Cast & Crew lists everyone in the server's order (actors, then
@@ -1711,6 +1717,7 @@ impl From<LibraryItem> for DetailItemData {
                 .and_then(|data| data.unplayed_item_count),
             playable: matches!(kind, DetailKind::Movie | DetailKind::Episode),
             streams,
+            server_tracks,
         }
     }
 }
@@ -1795,6 +1802,36 @@ fn detail_backdrop(item: &LibraryItem) -> Option<ImageRef> {
             index: Some(0),
             tag: tag.clone(),
         })
+}
+
+impl ItemMediaStream {
+    pub(crate) fn is_text(&self) -> bool {
+        self.is_text_subtitle || is_text_subtitle_codec(self.codec.as_deref())
+    }
+}
+
+/// The audio and subtitle streams among `streams`.
+pub(crate) fn track_streams(streams: &[ItemMediaStream]) -> Vec<StreamData> {
+    streams
+        .iter()
+        .filter(|stream| {
+            stream.kind.eq_ignore_ascii_case("audio")
+                || stream.kind.eq_ignore_ascii_case("subtitle")
+        })
+        .map(|stream| StreamData {
+            index: stream.index,
+            kind: stream.kind.clone(),
+            label: stream_label(stream),
+            language: stream.language.clone(),
+            title: stream.display_title.clone(),
+            codec: stream.codec.clone(),
+            is_default: stream.is_default,
+            is_forced: stream.is_forced,
+            is_hearing_impaired: stream.is_hearing_impaired,
+            is_text: stream.is_text(),
+            is_external: stream.is_external,
+        })
+        .collect()
 }
 
 fn stream_label(stream: &ItemMediaStream) -> String {
@@ -2248,6 +2285,8 @@ struct LibraryItem {
     run_time_ticks: Option<i64>,
     #[serde(rename = "MediaStreams", default)]
     media_streams: Vec<ItemMediaStream>,
+    #[serde(rename = "MediaSources", default)]
+    media_sources: Vec<ItemMediaSource>,
 }
 
 /// Libraries whose "Recently Added" shelf loads after the first screen.
@@ -2320,22 +2359,42 @@ struct BaseItemPerson {
     primary_image_tag: Option<String>,
 }
 
+/// The server's own choice of tracks for one version of an item.
 #[derive(Deserialize)]
-struct ItemMediaStream {
+struct ItemMediaSource {
+    #[serde(rename = "Id")]
+    id: Option<String>,
+    #[serde(rename = "DefaultAudioStreamIndex")]
+    default_audio_stream_index: Option<i32>,
+    #[serde(rename = "DefaultSubtitleStreamIndex")]
+    default_subtitle_stream_index: Option<i32>,
+}
+
+/// A stream as both an item and a PlaybackInfo response describe it.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ItemMediaStream {
     #[serde(rename = "Index")]
-    index: i32,
+    pub(crate) index: i32,
     #[serde(rename = "Type", default)]
-    kind: String,
+    pub(crate) kind: String,
     #[serde(rename = "Language")]
-    language: Option<String>,
+    pub(crate) language: Option<String>,
     #[serde(rename = "DisplayTitle")]
-    display_title: Option<String>,
+    pub(crate) display_title: Option<String>,
     #[serde(rename = "Codec")]
-    codec: Option<String>,
+    pub(crate) codec: Option<String>,
     #[serde(rename = "IsDefault", default)]
     is_default: bool,
+    #[serde(rename = "IsForced", default)]
+    is_forced: bool,
+    #[serde(rename = "IsHearingImpaired", default)]
+    is_hearing_impaired: bool,
     #[serde(rename = "IsExternal", default)]
-    is_external: bool,
+    pub(crate) is_external: bool,
+    #[serde(rename = "IsTextSubtitleStream", default)]
+    is_text_subtitle: bool,
+    #[serde(rename = "DeliveryUrl")]
+    pub(crate) delivery_url: Option<String>,
     #[serde(rename = "Width")]
     width: Option<i32>,
     #[serde(rename = "Height")]
@@ -2377,6 +2436,7 @@ mod tests {
     /// Builds a row the way the server sends one, so the grouping tests
     /// exercise the real deserialization as well.
     use super::*;
+    use crate::features::progress::ReportedTracks;
 
     #[test]
     fn media_segments_parse_into_seconds_and_drop_empty_spans() {
@@ -2672,6 +2732,73 @@ mod tests {
     }
 
     #[test]
+    fn a_single_item_tells_which_tracks_the_server_would_start() {
+        let item = |sources: &str| -> DetailItemData {
+            serde_json::from_str::<LibraryItem>(&format!(
+                r#"{{"Id":"movie-1","Name":"Movie","Type":"Movie"{sources}}}"#
+            ))
+            .unwrap()
+            .into()
+        };
+        // An item in a list comes without sources.
+        assert_eq!(item("").server_tracks, None);
+        // Of several versions, the item's own.
+        assert_eq!(
+            item(
+                r#","MediaSources":[
+                    {"Id":"other","DefaultAudioStreamIndex":7,"DefaultSubtitleStreamIndex":8},
+                    {"Id":"movie-1","DefaultAudioStreamIndex":2,"DefaultSubtitleStreamIndex":-1}
+                ]"#
+            )
+            .server_tracks,
+            Some(ServerTrackDefaults {
+                audio: Some(2),
+                subtitle: None
+            })
+        );
+        // No subtitle number at all is how Jellyfin says "none".
+        assert_eq!(
+            item(r#","MediaSources":[{"Id":"other","DefaultAudioStreamIndex":1}]"#).server_tracks,
+            Some(ServerTrackDefaults {
+                audio: Some(1),
+                subtitle: None
+            })
+        );
+    }
+
+    #[test]
+    fn streams_say_what_kind_of_subtitle_they_are() {
+        let streams: Vec<ItemMediaStream> = serde_json::from_str(
+            r#"[
+                {"Index":0,"Type":"Video","Codec":"h264"},
+                {"Index":1,"Type":"Subtitle","Codec":"subrip","IsForced":true,"IsHearingImpaired":true},
+                {"Index":2,"Type":"Subtitle","Codec":"PGSSUB","IsTextSubtitleStream":false},
+                {"Index":3,"Type":"Subtitle","Codec":"mov_text","IsTextSubtitleStream":true}
+            ]"#,
+        )
+        .unwrap();
+        let kinds = track_streams(&streams)
+            .iter()
+            .map(|stream| {
+                (
+                    stream.index,
+                    stream.is_forced,
+                    stream.is_hearing_impaired,
+                    stream.is_text,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                (1, true, true, true),
+                (2, false, false, false),
+                (3, false, false, true)
+            ]
+        );
+    }
+
+    #[test]
     fn every_library_but_playlists_gets_a_recently_added_shelf() {
         let response: ItemsResponse = serde_json::from_str(
             r#"{
@@ -2705,7 +2832,16 @@ mod tests {
             play_session_id: Some("session-1".into()),
         };
 
-        let start = serde_json::to_value(PlaybackReportBody::playing(&target, 0.0, false, None))
+        let report = ProgressReport {
+            target: target.clone(),
+            position_seconds: 0.0,
+            paused: false,
+            tracks: ReportedTracks {
+                audio: Some(2),
+                subtitle: Some(-1),
+            },
+        };
+        let start = serde_json::to_value(PlaybackReportBody::playing(&report, None))
             .expect("serialize start");
         assert_eq!(start["ItemId"], "item-1");
         assert_eq!(start["MediaSourceId"], "source-1");
@@ -2714,15 +2850,23 @@ mod tests {
         assert_eq!(start["IsPaused"], false);
         assert_eq!(start["CanSeek"], true);
         assert_eq!(start["PlayMethod"], "DirectPlay");
+        assert_eq!(start["AudioStreamIndex"], 2);
+        assert_eq!(start["SubtitleStreamIndex"], -1);
         assert!(start.get("EventName").is_none());
 
-        let progress = serde_json::to_value(PlaybackReportBody::playing(
-            &target,
-            61.5,
-            true,
-            Some("pause"),
-        ))
-        .expect("serialize progress");
+        let report = ProgressReport {
+            position_seconds: 61.5,
+            paused: true,
+            tracks: ReportedTracks {
+                audio: None,
+                subtitle: Some(4),
+            },
+            ..report
+        };
+        let progress = serde_json::to_value(PlaybackReportBody::playing(&report, Some("pause")))
+            .expect("serialize progress");
+        assert_eq!(progress["SubtitleStreamIndex"], 4);
+        assert!(progress.get("AudioStreamIndex").is_none());
         assert_eq!(progress["PositionTicks"], 615_000_000i64);
         assert_eq!(progress["IsPaused"], true);
         assert_eq!(progress["EventName"], "pause");
@@ -2732,7 +2876,14 @@ mod tests {
         let stopped = serde_json::to_value(PlaybackReportBody::stopped(&target, 61.5))
             .expect("serialize stop");
         assert_eq!(stopped["PositionTicks"], 615_000_000i64);
-        for absent in ["IsPaused", "CanSeek", "PlayMethod", "EventName"] {
+        for absent in [
+            "IsPaused",
+            "CanSeek",
+            "PlayMethod",
+            "EventName",
+            "AudioStreamIndex",
+            "SubtitleStreamIndex",
+        ] {
             assert!(
                 stopped.get(absent).is_none(),
                 "{absent} must not be sent on a stop report"
@@ -2742,13 +2893,18 @@ mod tests {
 
     #[test]
     fn a_missing_play_session_id_is_omitted_rather_than_sent_as_null() {
-        let target = ReportTarget {
-            item_id: "item-1".into(),
-            media_source_id: "source-1".into(),
-            play_session_id: None,
+        let report = ProgressReport {
+            target: ReportTarget {
+                item_id: "item-1".into(),
+                media_source_id: "source-1".into(),
+                play_session_id: None,
+            },
+            position_seconds: 1.0,
+            paused: false,
+            tracks: ReportedTracks::default(),
         };
-        let body = serde_json::to_value(PlaybackReportBody::playing(&target, 1.0, false, None))
-            .expect("serialize");
+        let body =
+            serde_json::to_value(PlaybackReportBody::playing(&report, None)).expect("serialize");
         assert!(body.get("PlaySessionId").is_none());
     }
 }

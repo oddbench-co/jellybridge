@@ -203,6 +203,16 @@ impl PlayerVm {
         }
     }
 
+    /// Empties the track menus and closes whichever menu is open: the item
+    /// they were about is being replaced.
+    fn clear_tracks(&mut self) {
+        self.audio_options.clear();
+        self.subtitle_options.clear();
+        self.audio_index = 0;
+        self.subtitle_index = 0;
+        self.menu = PlayerMenu::None;
+    }
+
     fn sync_timeline(&mut self) {
         if !self.scrubbing {
             self.timeline_position = self.position.clamp(0.0, self.duration.max(1.0));
@@ -221,8 +231,7 @@ impl PlayerVm {
 }
 
 /// mpv's tracks as Jellyfin lists them: for each of Jellyfin's `kind`
-/// streams, the embedded track with its index, else the downloaded copy
-/// (titled with Jellyfin's label), relabelled with Jellyfin's display title.
+/// streams the track with its number, under Jellyfin's display title.
 /// Without any match (no stream list yet) mpv's tracks are kept as they are.
 fn jellyfin_tracks(
     streams: &[(i64, String, String)],
@@ -233,16 +242,10 @@ fn jellyfin_tracks(
         .iter()
         .filter(|(_, stream_kind, _)| stream_kind == kind)
         .filter_map(|(index, _, label)| {
-            let embedded = tracks.iter().find(|track| {
-                track.external_filename.is_none() && track.source_index == Some(*index)
-            });
-            let external = || {
-                tracks.iter().find(|track| {
-                    track.external_filename.is_some()
-                        && track.title.as_deref() == Some(label.as_str())
-                })
-            };
-            let mut track = embedded.or_else(external)?.clone();
+            let mut track = tracks
+                .iter()
+                .find(|track| track.source_index == Some(*index))?
+                .clone();
             track.label.clone_from(label);
             Some(track)
         })
@@ -258,7 +261,10 @@ pub fn apply_player_event(
 ) {
     let player = &mut state.player;
     match event {
-        PlayerEvent::Loaded => player.status.clear(),
+        PlayerEvent::Loaded => {
+            player.loading = false;
+            player.status.clear();
+        }
         PlayerEvent::Paused(paused) => player.paused = paused,
         PlayerEvent::Volume(volume) => player.volume = volume as f32,
         PlayerEvent::Muted(muted) => player.muted = muted,
@@ -284,8 +290,8 @@ pub fn apply_player_event(
             selected_subtitle,
         } => {
             // The menus list Jellyfin's streams under its labels, each
-            // played by the mpv track carrying it; mpv's own extras (tracks
-            // Jellyfin skips, downloaded copies of embedded ones) stay out.
+            // played by the mpv track carrying it; tracks Jellyfin does not
+            // list stay out.
             let audio = jellyfin_tracks(&player.streams, "Audio", audio);
             let subtitles = jellyfin_tracks(&player.streams, "Subtitle", subtitles);
             let selected_audio_index = audio
@@ -359,7 +365,9 @@ pub fn present_neighbours(context: &AppContext, has_previous: bool, has_next: bo
 
 /// The player stays up, spinning, while the next item's stream is prepared.
 pub fn present_player_loading(context: &AppContext) {
+    forget_tracks(context);
     context.ui.update(|state| {
+        state.player.clear_tracks();
         state.player.loading = true;
         state.player.status.clear();
         apply_player_overlay(state, &PlayerOverlay::default());
@@ -392,7 +400,6 @@ pub fn apply_player_overlay(state: &mut UiState, overlay: &PlayerOverlay) {
     });
 }
 
-/// Enters the player screen after a stream was prepared and handed to mpv.
 /// The user's skip lengths, from their Playback settings.
 pub fn present_skip_lengths(context: &AppContext, back: f64, forward: f64) {
     context.ui.update(move |state| {
@@ -401,12 +408,22 @@ pub fn present_skip_lengths(context: &AppContext, back: f64, forward: f64) {
     });
 }
 
+/// The tracks behind the menus belong to an item that is being left: until
+/// mpv lists the next one's, there is nothing to pick.
+fn forget_tracks(context: &AppContext) {
+    if let Ok(mut tracks) = context.player_tracks.lock() {
+        *tracks = PlayerTrackState::default();
+    }
+}
+
+/// Enters the player screen after a stream was prepared and handed to mpv.
 pub fn present_playback_started(
     context: &AppContext,
     title: PlayerTitle,
     initial_position: f64,
     initial_duration: f64,
 ) {
+    forget_tracks(context);
     context.ui.update(move |state| {
         let now = state.ctx.input(|input| input.time);
         let player = &mut state.player;
@@ -435,7 +452,7 @@ pub fn present_playback_started(
         player.position = initial_position.clamp(0.0, player.duration.max(1.0));
         player.scrubbing = false;
         player.timeline_position = player.position;
-        player.menu = PlayerMenu::None;
+        player.clear_tracks();
         player.stats = None;
         player.pending_click = None;
         player.status.clear();
@@ -1742,38 +1759,59 @@ mod tests {
 
     #[test]
     fn menus_list_jellyfin_streams_played_by_their_mpv_tracks() {
-        let track = |id: i64, source: Option<i64>, title: &str, external: bool| PlayerTrack {
+        let track = |id: i64, source: Option<i64>, external: bool| PlayerTrack {
             id,
             label: format!("mpv {id}"),
             source_index: source,
             language: Some("fra".to_owned()),
-            title: Some(title.to_owned()),
+            title: Some("French".to_owned()),
             external_filename: external.then(|| format!("/tmp/{id}.srt")),
         };
+        let stream =
+            |index: i64, kind: &str, label: &str| (index, kind.to_owned(), label.to_owned());
         let streams = vec![
-            (3, "Subtitle".to_owned(), "French SDH - SubRip".to_owned()),
-            (4, "Subtitle".to_owned(), "French Full - SubRip".to_owned()),
-            (1, "Audio".to_owned(), "French - E-AC-3".to_owned()),
+            // Two files beside the video that the server names alike.
+            stream(0, "Subtitle", "French - External"),
+            stream(1, "Subtitle", "French - External"),
+            stream(3, "Audio", "French - E-AC-3"),
+            stream(4, "Subtitle", "French SDH - SubRip"),
         ];
         let tracks = vec![
-            // Embedded: Jellyfin's stream 3, and a WebVTT track it skips.
-            track(1, Some(3), "French SDH", false),
-            track(2, Some(5), "French SDH - WebVTT", false),
-            // Downloaded copies of streams 3 and 4.
-            track(3, Some(0), "French SDH - SubRip", true),
-            track(4, Some(0), "French Full - SubRip", true),
+            // Embedded: Jellyfin's stream 4, and a track it does not list.
+            track(1, Some(4), false),
+            track(2, Some(5), false),
+            // The files, in the order they arrived.
+            track(3, Some(1), true),
+            track(4, Some(0), true),
         ];
         let listed = jellyfin_tracks(&streams, "Subtitle", tracks);
-        // Stream 3 plays from the file itself, stream 4 from its copy.
         assert_eq!(
             listed.iter().map(|track| track.id).collect::<Vec<_>>(),
-            [1, 4]
+            [4, 3, 1]
         );
-        assert_eq!(listed[0].label, "French SDH - SubRip");
+        assert_eq!(listed[2].label, "French SDH - SubRip");
         // No stream list: mpv's tracks as they are.
         assert_eq!(
-            jellyfin_tracks(&[], "Audio", vec![track(7, Some(1), "x", false)]).len(),
+            jellyfin_tracks(&[], "Audio", vec![track(7, Some(1), false)]).len(),
             1
         );
+    }
+
+    #[test]
+    fn the_menus_are_empty_until_the_next_item_lists_its_tracks() {
+        let mut player = PlayerVm {
+            audio_options: vec!["English".to_owned(), "Japanese".to_owned()],
+            subtitle_options: vec!["Off".to_owned(), "English".to_owned()],
+            audio_index: 1,
+            subtitle_index: 1,
+            menu: PlayerMenu::Audio,
+            ..PlayerVm::default()
+        };
+        player.clear_tracks();
+        assert!(player.audio_options.is_empty() && player.subtitle_options.is_empty());
+        assert_eq!((player.audio_index, player.subtitle_index), (0, 0));
+        assert_eq!(player.menu, PlayerMenu::None);
+        // The shortcuts have nothing to switch to either.
+        assert_eq!(next_track_index(player.audio_index, 0), None);
     }
 }

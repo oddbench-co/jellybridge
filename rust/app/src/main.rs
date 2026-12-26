@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use app::{AppContext, AppState, PlayerTrackState};
-use features::progress::PlaybackReporter;
+use features::reports::Reports;
 use services::playback::PreparedPlayback;
 use services::player::{PlayerEvent, create_player};
 use services::render::{NativeDisplay, RenderHost, native_display};
@@ -143,7 +143,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))
             })
             .collect(),
-        device: stored_settings.device.clone(),
+        device: stored_settings.device,
+        track_choices: stored_settings.playback_preferences,
         ..AppState::default()
     };
     let image_cache = cache_directory()?;
@@ -160,33 +161,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let playback = Arc::new(Mutex::new(None::<PreparedPlayback>));
     let player_tracks = Arc::new(Mutex::new(PlayerTrackState::default()));
     let state = Arc::new(Mutex::new(app_state));
-    let reporter = Arc::new(Mutex::new(PlaybackReporter::default()));
+    let reports = Arc::new(Reports::default());
     let event_playback = playback.clone();
     let event_tracks = player_tracks.clone();
     let event_runtime = runtime.handle().clone();
     let event_ui = ui_handle.clone();
     let event_state = state.clone();
-    let event_reporter = reporter.clone();
+    let event_reports = reports.clone();
     let refresh = Arc::new(tokio::sync::Notify::new());
-    let event_refresh = refresh.clone();
     let (render_client_slot, player_worker) = create_player(move |event| {
         let ended = matches!(event, PlayerEvent::Ended);
         // Turn mpv's position and pause events into Jellyfin reports. The
         // reporter throttles them, so this only issues a request when the
         // server actually needs one.
-        let due = match &event {
-            PlayerEvent::Position { seconds, .. } => event_reporter
-                .lock()
-                .ok()
-                .and_then(|mut reporter| reporter.note_position(*seconds, Instant::now())),
-            PlayerEvent::Paused(paused) => event_reporter
-                .lock()
-                .ok()
-                .and_then(|mut reporter| reporter.note_paused(*paused, Instant::now())),
-            _ => None,
-        };
-        if let Some(report) = due {
-            features::playback::send_progress_report(&event_state, &event_runtime, report);
+        match &event {
+            PlayerEvent::Position { seconds, .. } => event_reports.note_position(*seconds),
+            PlayerEvent::Paused(paused) => event_reports.note_paused(*paused),
+            _ => {}
         }
         // Skip Intro and Up Next follow the playhead; the now-playing context
         // is small, so this is cheap at mpv's 4 Hz position rate.
@@ -233,12 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if ended {
             // Commit the final position before the proxy goes away; Jellyfin
             // decides from this whether the item counts as watched.
-            features::playback::finish_report(
-                &event_reporter,
-                &event_state,
-                &event_runtime,
-                &event_refresh,
-            );
+            event_reports.finish();
             if let Ok(mut slot) = event_playback.lock()
                 && let Some(remote) = slot.take()
             {
@@ -264,7 +250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         image_cache,
         image_limit: Arc::new(tokio::sync::Semaphore::new(6)),
         playback,
-        reporter,
+        reports,
         player_sender,
         render_ready: render_ready_rx,
         player_tracks,
@@ -272,6 +258,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         refresh,
     };
     runtime.spawn(features::refresh::run_refresh_loop(context.clone()));
+    {
+        let reports = context.reports.clone();
+        let refresh = context.refresh.clone();
+        runtime.spawn(async move { reports.run(&refresh).await });
+    }
     // Its updates queue up and land on the window's first frame.
     features::auth::restore_session(&context, prefetched_home, home_snapshot);
 

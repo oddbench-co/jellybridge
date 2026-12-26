@@ -98,10 +98,7 @@ pub async fn run_refresh_loop(context: AppContext) {
 }
 
 pub fn refresh_visible(context: &AppContext) {
-    let playing = context
-        .reporter
-        .lock()
-        .is_ok_and(|reporter| reporter.is_active());
+    let playing = context.reports.is_active();
     let loading = context.catalog_request.lock().is_ok_and(|request| {
         request
             .as_ref()

@@ -412,8 +412,37 @@ pub fn logout(context: &AppContext) {
     ui::show_login(context, message.as_deref().unwrap_or(""));
 }
 
+/// Forgets the session, but not what is this computer's and only read from
+/// its settings file at launch.
 pub fn reset_session_state(state: &mut AppState) {
-    let grid_settings = std::mem::take(&mut state.grid_settings);
-    *state = AppState::default();
-    state.grid_settings = grid_settings;
+    *state = AppState {
+        grid_settings: std::mem::take(&mut state.grid_settings),
+        track_choices: std::mem::take(&mut state.track_choices),
+        ..AppState::default()
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::pages::{GridKind, GridSettings};
+    use crate::services::session::StoredPlaybackPreference;
+
+    #[test]
+    fn signing_out_keeps_what_was_only_read_at_launch() {
+        let mut state = AppState {
+            account_name: "tester".into(),
+            grid_settings: [(
+                "movies".to_owned(),
+                GridSettings::default_for(GridKind::Folder),
+            )]
+            .into(),
+            track_choices: [("movie:1".to_owned(), StoredPlaybackPreference::default())].into(),
+            ..AppState::default()
+        };
+        reset_session_state(&mut state);
+        assert!(state.account_name.is_empty());
+        assert!(state.grid_settings.contains_key("movies"));
+        assert!(state.track_choices.contains_key("movie:1"));
+    }
 }

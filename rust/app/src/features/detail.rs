@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
-use crate::app::{AppContext, AppState, DetailTrackSelection, RetryAction, cancel_catalog_request};
-use crate::features::playback::{best_preference_match, clean_preference, playback_preference_key};
-use crate::services::session::{StoredPlaybackPreference, StoredSettings};
+use crate::app::{AppContext, RetryAction, cancel_catalog_request};
+use crate::features::tracks::{self, TrackType};
+use crate::services::playback::ServerTrackDefaults;
 use crate::ui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +112,7 @@ pub struct PersonData {
     pub image: Option<ImageRef>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamData {
     pub index: i32,
     pub kind: String,
@@ -121,6 +121,12 @@ pub struct StreamData {
     pub title: Option<String>,
     pub codec: Option<String>,
     pub is_default: bool,
+    /// Subtitles only for foreign dialogue and signs (Jellyfin's `IsForced`).
+    pub is_forced: bool,
+    /// Subtitles for the hard of hearing (Jellyfin's `IsHearingImpaired`).
+    pub is_hearing_impaired: bool,
+    /// Text subtitles, as opposed to pictures of text.
+    pub is_text: bool,
     /// Served from a file beside the video (Jellyfin's `IsExternal`), not
     /// from the container. Jellyfin numbers these among the container's own
     /// streams, which shifts the container streams' indexes.
@@ -181,7 +187,11 @@ pub struct DetailItemData {
     pub resume_seconds: f64,
     pub unplayed_count: Option<i32>,
     pub playable: bool,
+    /// Empty for items loaded with the short field list (a collection's).
     pub streams: Vec<StreamData>,
+    /// The tracks the server would start this viewer with, where the response
+    /// told: a single item does, a list does not.
+    pub server_tracks: Option<ServerTrackDefaults>,
 }
 
 #[cfg(test)]
@@ -233,6 +243,7 @@ impl DetailItemData {
             unplayed_count: None,
             playable: kind.is_video(),
             streams: Vec::new(),
+            server_tracks: None,
         }
     }
 }
@@ -504,10 +515,8 @@ pub fn start_detail(context: &AppContext, target: DetailTarget) {
         }
         match result {
             Ok(page) => {
-                let settings = ctx.settings_store.load().unwrap_or_default();
                 if let Ok(mut state) = ctx.state.lock() {
                     state.detail.update(DetailMessage::Loaded(Box::new(page)));
-                    state.detail_tracks = detail_track_defaults(&state.detail, &settings);
                 }
                 ui::detail::present(&ctx, generation);
             }
@@ -589,129 +598,18 @@ pub fn update_detail_mutation(context: &AppContext, message: DetailMessage) {
     }
 }
 
-pub fn select_detail_track(context: &AppContext, index: i32, audio: bool) {
-    let preference = context.state.lock().ok().and_then(|mut state| {
-        if audio {
-            if usize::try_from(index)
-                .ok()
-                .is_none_or(|index| index >= state.detail_tracks.audio_ids.len())
-            {
-                return None;
-            }
-            state.detail_tracks.audio_index = index;
-        } else {
-            if usize::try_from(index)
-                .ok()
-                .is_none_or(|index| index >= state.detail_tracks.subtitle_ids.len())
-            {
-                return None;
-            }
-            state.detail_tracks.subtitle_index = index;
-        }
-        selected_detail_preference(&state)
-    });
-    let Some((key, preference)) = preference else {
-        return;
-    };
-    // The settings store does blocking file I/O, so persist off the UI thread.
-    let ctx = context.clone();
-    context.runtime.spawn(async move {
-        let store = ctx.settings_store.clone();
-        let result =
-            tokio::task::spawn_blocking(move || store.save_playback_preference(&key, preference))
-                .await;
-        if !matches!(result, Ok(Ok(()))) {
-            tracing::warn!("playback preference could not be saved");
-            ui::set_message(&ctx, "Playback preference could not be saved");
-        }
-    });
-}
-
-fn selected_detail_preference(state: &AppState) -> Option<(String, StoredPlaybackPreference)> {
-    let item = &state.detail.snapshot().page?.item;
-    let settings = state.detail_tracks.clone();
-    let audio_stream = usize::try_from(settings.audio_index)
+/// The viewer picked entry `index` of the page's audio or subtitle list.
+pub fn select_detail_track(context: &AppContext, kind: TrackType, index: usize) {
+    let changed = context
+        .state
+        .lock()
         .ok()
-        .and_then(|index| settings.audio_ids.get(index))
-        .and_then(|selected| {
-            item.streams.iter().find(|stream| {
-                stream.kind.eq_ignore_ascii_case("audio") && stream.index == *selected
-            })
-        });
-    let subtitle_selection = usize::try_from(settings.subtitle_index)
-        .ok()
-        .and_then(|index| settings.subtitle_ids.get(index))
-        .copied()
-        .flatten();
-    let subtitle_stream = subtitle_selection.and_then(|selected| {
-        item.streams
-            .iter()
-            .find(|stream| stream.kind.eq_ignore_ascii_case("subtitle") && stream.index == selected)
-    });
-    Some((
-        playback_preference_key(item),
-        StoredPlaybackPreference {
-            audio_language: audio_stream.and_then(|stream| clean_preference(&stream.language)),
-            audio_title: audio_stream.and_then(|stream| clean_preference(&stream.title)),
-            subtitle_language: subtitle_stream
-                .and_then(|stream| clean_preference(&stream.language)),
-            subtitle_title: subtitle_stream.and_then(|stream| clean_preference(&stream.title)),
-            subtitles_disabled: subtitle_selection.is_none() && settings.subtitle_ids.len() > 1,
-        },
-    ))
-}
-
-pub fn detail_track_defaults(
-    model: &DetailModel,
-    settings: &StoredSettings,
-) -> DetailTrackSelection {
-    let Some(page) = model.snapshot().page else {
-        return DetailTrackSelection::default();
-    };
-    let audio = page
-        .item
-        .streams
-        .iter()
-        .filter(|stream| stream.kind.eq_ignore_ascii_case("audio"))
-        .collect::<Vec<_>>();
-    let subtitles = page
-        .item
-        .streams
-        .iter()
-        .filter(|stream| stream.kind.eq_ignore_ascii_case("subtitle"))
-        .collect::<Vec<_>>();
-    let preference = settings
-        .playback_preferences
-        .get(&playback_preference_key(&page.item));
-    let audio_index = preference
-        .and_then(|preference| {
-            best_preference_match(&audio, &preference.audio_language, &preference.audio_title)
-        })
-        .or_else(|| audio.iter().position(|stream| stream.is_default))
-        .and_then(|index| i32::try_from(index).ok())
-        .unwrap_or(0);
-    let subtitle_default = if preference.is_some_and(|preference| preference.subtitles_disabled) {
-        0
-    } else {
-        preference
-            .and_then(|preference| {
-                best_preference_match(
-                    &subtitles,
-                    &preference.subtitle_language,
-                    &preference.subtitle_title,
-                )
-            })
-            .or_else(|| subtitles.iter().position(|stream| stream.is_default))
-            .and_then(|index| i32::try_from(index + 1).ok())
-            .unwrap_or(0)
-    };
-    DetailTrackSelection {
-        audio_ids: audio.iter().map(|stream| stream.index).collect(),
-        subtitle_ids: std::iter::once(None)
-            .chain(subtitles.iter().map(|stream| Some(stream.index)))
-            .collect(),
-        audio_index,
-        subtitle_index: subtitle_default,
+        .and_then(|mut state| tracks::pick_on_page(&mut state, kind, index));
+    if let Some(key) = changed {
+        tracks::save(context, key);
+        // The page's selection is worked out from the choice, so draw it
+        // from the new one.
+        ui::detail::present_refresh(context, context.current_generation());
     }
 }
 

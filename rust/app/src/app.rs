@@ -11,7 +11,8 @@ use crate::api::JellyfinApi;
 use crate::features::detail::{DetailModel, DetailPageData, DetailTarget};
 use crate::features::now_playing::NowPlaying;
 use crate::features::pages::{FilterOptions, GridSettings, LibraryRef, Page, PageRoute, Shelf};
-use crate::features::progress::PlaybackReporter;
+use crate::features::reports::Reports;
+use crate::features::tracks::TrackChoices;
 use crate::services::playback::PreparedPlayback;
 use crate::services::player::{PlayerSender, PlayerTrack};
 use crate::services::session::{SessionStore, SettingsStore};
@@ -49,7 +50,9 @@ pub struct AppState {
     /// The filter dialog's choices for the grid on screen, by settings key.
     pub filter_options: Option<(String, FilterOptions)>,
     pub detail: DetailModel,
-    pub detail_tracks: DetailTrackSelection,
+    /// The audio and subtitle choices of every title, as in the settings
+    /// file. Kept here so that a pick counts at once, everywhere.
+    pub track_choices: TrackChoices,
     pub retry: RetryAction,
     /// The item in the player and its neighbours/segments, while playing.
     pub now_playing: Option<NowPlaying>,
@@ -61,19 +64,10 @@ pub struct AppState {
     pub device: HashMap<String, String>,
 }
 
-#[derive(Clone, Default)]
-pub struct DetailTrackSelection {
-    pub audio_ids: Vec<i32>,
-    pub subtitle_ids: Vec<Option<i32>>,
-    pub audio_index: i32,
-    pub subtitle_index: i32,
-}
-
 #[derive(Default)]
 pub struct PlayerTrackState {
     pub audio: Vec<PlayerTrack>,
     pub subtitles: Vec<PlayerTrack>,
-    pub preference_key: Option<String>,
 }
 
 impl Default for AppState {
@@ -88,7 +82,7 @@ impl Default for AppState {
             grid_settings: HashMap::new(),
             filter_options: None,
             detail: DetailModel::default(),
-            detail_tracks: DetailTrackSelection::default(),
+            track_choices: TrackChoices::new(),
             retry: RetryAction::Page,
             now_playing: None,
             queue: None,
@@ -131,8 +125,8 @@ pub struct AppContext {
     pub image_cache: PathBuf,
     pub image_limit: Arc<tokio::sync::Semaphore>,
     pub playback: Arc<Mutex<Option<PreparedPlayback>>>,
-    /// Tracks what is playing so progress can be reported to the server.
-    pub reporter: Arc<Mutex<PlaybackReporter>>,
+    /// Tells the server what is playing.
+    pub reports: Arc<Reports>,
     pub player_sender: PlayerSender,
     /// Goes true once mpv's render context exists. Playback waits on it before
     /// `loadfile`, so mpv has a video output when it picks a decode path.

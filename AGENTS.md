@@ -11,7 +11,11 @@ libmpv playback. The single production crate lives in `rust/app`:
   window is reached through the opaque `ui::UiHandle`.
 - `src/api.rs` — the one Jellyfin HTTP client (browsing, auth, images).
 - `src/features/` — use-cases by feature: `auth`, `catalog`, `detail`
-  (message/effect state machine + orchestration), `playback`.
+  (message/effect state machine + orchestration), `playback`, `tracks` (the
+  one rule for which audio and subtitles a title starts with, asked by the
+  item page and the player alike, and what is remembered of a pick),
+  `language` (compares `en`, `eng` and `en-US`), `progress` (which playback
+  events are worth a report) and `reports` (sends them one after another).
 - `src/services/` — infrastructure: `artwork` (disk cache), `session`
   (hardened session/settings stores), `playback` (PlaybackInfo + subtitle
   materialization), `libmpv` (libmpv loaded with `dlopen` on first play, not
@@ -58,6 +62,10 @@ installed to play, not to build. Performance work follows
   in containers. `snap/snapcraft.yaml`, `packaging/arch/`, `packaging/copr/`
   and `scripts/{aur,copr,vendor-crates}.sh` feed the stores; see
   `docs/PUBLISHING.md`.
+- `scripts/track-test/server.sh` — a throwaway Jellyfin server (rootless
+  podman) with generated videos, for anything that reports playback: reports
+  move resume points and remembered tracks, so never test them against a real
+  account. Scenarios: `specs/001-remember-tracks/quickstart.md`.
 - `scripts/vm-test/` — headless QEMU VMs that install each package on a
   distro's live ISO and run a scripted scenario; see
   `docs/rust-port/platform-matrix.md`.

@@ -14,7 +14,8 @@ use crate::app::AppContext;
 use crate::features::detail::{
     DetailItemData, DetailKind, DetailPageData, ImageType, PersonData, StreamData,
 };
-use crate::features::playback::clean_preference;
+use crate::features::tracks::{self, TrackType};
+use crate::services::session::StoredPlaybackPreference;
 
 /// What the detail page shows. `Default` is the blank page: resetting is
 /// replacing the whole value, so nothing can be left behind from the previous
@@ -60,8 +61,8 @@ pub struct DetailVm {
     pub guest_stars: Vec<DetailPerson>,
     pub audio_options: Vec<String>,
     pub subtitle_options: Vec<String>,
-    pub audio_index: i32,
-    pub subtitle_index: i32,
+    pub audio_index: usize,
+    pub subtitle_index: usize,
     /// The ribbon's info row, item by item as jellyfin-web lays it out.
     pub misc: Vec<MiscItem>,
     /// The item has a trailer (local or online): the ribbon offers it.
@@ -154,14 +155,17 @@ pub fn present_refresh(context: &AppContext, _generation: u64) {
 }
 
 fn present_page(context: &AppContext, background: bool) {
-    let (page, error, can_go_back, tracks) = match context.state.lock() {
+    let (page, error, can_go_back, choice) = match context.state.lock() {
         Ok(state) => {
             let snapshot = state.detail.snapshot();
             (
                 snapshot.page.cloned(),
                 snapshot.error.unwrap_or_default().to_owned(),
                 !state.history.is_empty(),
-                state.detail_tracks.clone(),
+                snapshot
+                    .page
+                    .and_then(|page| state.track_choices.get(&tracks::choice_key(&page.item)))
+                    .cloned(),
             )
         }
         Err(_) => return,
@@ -180,7 +184,7 @@ fn present_page(context: &AppContext, background: bool) {
         return;
     };
     let message = page.children_error.clone().unwrap_or(error);
-    let vm = detail_vm(&page, &tracks);
+    let vm = detail_vm(&page, choice.as_ref());
     context.ui.update(move |state| {
         if !background {
             state.screen = Screen::Detail;
@@ -193,7 +197,7 @@ fn present_page(context: &AppContext, background: bool) {
 }
 
 /// Everything the page draws, derived from the loaded page in one place.
-fn detail_vm(page: &DetailPageData, tracks: &crate::app::DetailTrackSelection) -> DetailVm {
+fn detail_vm(page: &DetailPageData, choice: Option<&StoredPlaybackPreference>) -> DetailVm {
     let item = &page.item;
     let episode_page = item.kind == DetailKind::Episode;
     let progress_item = if item.kind == DetailKind::Series {
@@ -209,22 +213,22 @@ fn detail_vm(page: &DetailPageData, tracks: &crate::app::DetailTrackSelection) -
         .map(to_next_up_card)
         .into_iter()
         .collect();
-    let audio_options = item
-        .streams
-        .iter()
-        .filter(|stream| stream.kind.eq_ignore_ascii_case("audio"))
-        .enumerate()
-        .map(|(index, stream)| detail_stream_label(stream, "Audio", index))
-        .collect();
-    let subtitle_options = std::iter::once("Off".to_owned())
-        .chain(
-            item.streams
-                .iter()
-                .filter(|stream| stream.kind.eq_ignore_ascii_case("subtitle"))
-                .enumerate()
-                .map(|(index, stream)| detail_stream_label(stream, "Subtitle", index)),
-        )
-        .collect();
+    // The page marks what Play would start.
+    let start = tracks::start_tracks(&item.streams, choice, item.server_tracks);
+    let audio = tracks::playable(&item.streams, TrackType::Audio).collect::<Vec<_>>();
+    let subtitles = tracks::playable(&item.streams, TrackType::Subtitle).collect::<Vec<_>>();
+    let position = |streams: &[&StreamData], wanted: Option<i32>| {
+        streams
+            .iter()
+            .position(|stream| Some(stream.index) == wanted)
+    };
+    let labels = |streams: &[&StreamData], fallback: &str| {
+        streams
+            .iter()
+            .enumerate()
+            .map(|(index, stream)| detail_stream_label(stream, fallback, index))
+            .collect::<Vec<_>>()
+    };
     DetailVm {
         id: item.id.clone(),
         title: item.title.clone(),
@@ -333,10 +337,12 @@ fn detail_vm(page: &DetailPageData, tracks: &crate::app::DetailTrackSelection) -
             .collect(),
         people: item.people.iter().map(to_detail_person).collect(),
         guest_stars: item.guest_stars.iter().map(to_detail_person).collect(),
-        audio_options,
-        subtitle_options,
-        audio_index: tracks.audio_index,
-        subtitle_index: tracks.subtitle_index,
+        audio_index: position(&audio, start.audio).unwrap_or(0),
+        audio_options: labels(&audio, "Audio"),
+        subtitle_index: position(&subtitles, start.subtitle).map_or(0, |position| position + 1),
+        subtitle_options: std::iter::once("Off".to_owned())
+            .chain(labels(&subtitles, "Subtitle"))
+            .collect(),
         misc: misc_items(&page.item, true),
         has_trailer: item.local_trailers > 0 || !item.trailer_urls.is_empty(),
     }
@@ -1196,10 +1202,7 @@ fn draw_info(ui: &mut Ui, state: &mut UiState, layout: &Layout, actions: &mut Ve
             ("detail-track", true),
         ) {
             detail.audio_index = picked;
-            actions.push(UiAction::DetailTrack {
-                index: picked,
-                audio: true,
-            });
+            actions.push(UiAction::DetailTrack(TrackType::Audio, picked));
         }
     }
     if detail.subtitle_options.len() > 1 {
@@ -1212,10 +1215,7 @@ fn draw_info(ui: &mut Ui, state: &mut UiState, layout: &Layout, actions: &mut Ve
             ("detail-track", false),
         ) {
             detail.subtitle_index = picked;
-            actions.push(UiAction::DetailTrack {
-                index: picked,
-                audio: false,
-            });
+            actions.push(UiAction::DetailTrack(TrackType::Subtitle, picked));
         }
     }
 
@@ -1537,11 +1537,10 @@ fn track_select(
     ui: &mut Ui,
     field: Rect,
     options: &[String],
-    index: i32,
+    selected: usize,
     id: (&str, bool),
-) -> Option<i32> {
+) -> Option<usize> {
     let em = jf::EM;
-    let selected = usize::try_from(index).unwrap_or(0);
     let id = Id::new(id);
     let response = ui.interact(field, id, Sense::click());
     widgets::describe_button(
@@ -1603,7 +1602,9 @@ fn track_select(
             Some(selected),
         );
         if let Some(choice) = choice {
-            picked = (choice != selected).then(|| i32::try_from(choice).unwrap_or(0));
+            // Also the entry already marked: confirming what the server
+            // proposes makes it the choice for the rest of the show.
+            picked = Some(choice);
             open = false;
         }
         if close {
@@ -2550,7 +2551,7 @@ fn detail_card_subtitle(item: &DetailItemData) -> String {
 fn detail_stream_label(stream: &StreamData, fallback: &str, index: usize) -> String {
     if !stream.label.is_empty() {
         stream.label.clone()
-    } else if let Some(codec) = clean_preference(&stream.codec) {
+    } else if let Some(codec) = tracks::clean(&stream.codec) {
         codec.to_uppercase()
     } else {
         format!("{fallback} {}", index + 1)
@@ -2660,6 +2661,7 @@ fn format_air_date((year, month, day): (i32, u32, u32)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::playback::ServerTrackDefaults;
 
     #[test]
     fn an_episode_info_row_leads_with_the_air_date_like_jellyfin() {
@@ -2733,5 +2735,77 @@ mod tests {
         assert_eq!(detail_card_subtitle(&episode), "1/31/2025 • 49m");
         episode.runtime_seconds = Some(3_900.0);
         assert_eq!(detail_card_subtitle(&episode), "1/31/2025 • 1h 5m");
+    }
+
+    fn page(item: DetailItemData) -> DetailPageData {
+        DetailPageData {
+            item,
+            seasons: Vec::new(),
+            episodes: Vec::new(),
+            similar: Vec::new(),
+            sections: Vec::new(),
+            children_error: None,
+        }
+    }
+
+    fn stream(index: i32, kind: &str, language: &str) -> StreamData {
+        StreamData {
+            index,
+            kind: kind.into(),
+            label: format!("{language} {index}"),
+            language: Some(language.into()),
+            is_text: true,
+            ..StreamData::default()
+        }
+    }
+
+    #[test]
+    fn the_track_lists_mark_what_play_would_start() {
+        let mut movie = DetailItemData::fixture("movie", DetailKind::Movie);
+        movie.streams = vec![
+            // Beside the video, where the player cannot play audio from.
+            StreamData {
+                is_external: true,
+                ..stream(0, "Audio", "deu")
+            },
+            stream(1, "Audio", "eng"),
+            stream(2, "Audio", "jpn"),
+            stream(3, "Subtitle", "eng"),
+            stream(4, "Subtitle", "fin"),
+        ];
+        movie.server_tracks = Some(ServerTrackDefaults::new(Some(2), Some(4)));
+        let page = page(movie);
+        let vm = detail_vm(&page, None);
+        assert_eq!(vm.audio_options, ["eng 1", "jpn 2"]);
+        assert_eq!(vm.subtitle_options, ["Off", "eng 3", "fin 4"]);
+        assert_eq!((vm.audio_index, vm.subtitle_index), (1, 2));
+
+        // The same page after a pick, here or in the player.
+        let choice = StoredPlaybackPreference {
+            audio_language: Some("eng".into()),
+            subtitles_disabled: true,
+            ..StoredPlaybackPreference::default()
+        };
+        let vm = detail_vm(&page, Some(&choice));
+        assert_eq!((vm.audio_index, vm.subtitle_index), (0, 0));
+    }
+
+    /// As in jellyfin-web, whose show and season pages have none either: the
+    /// choice is made on an episode or in the player.
+    #[test]
+    fn a_show_has_no_track_lists_whatever_was_chosen_for_it() {
+        let choice = StoredPlaybackPreference {
+            audio_language: Some("jpn".into()),
+            ..StoredPlaybackPreference::default()
+        };
+        for kind in [DetailKind::Series, DetailKind::Season] {
+            let mut show = page(DetailItemData::fixture("show", kind));
+            let mut episode = DetailItemData::fixture("episode", DetailKind::Episode);
+            episode.streams = vec![stream(1, "Audio", "eng"), stream(2, "Audio", "jpn")];
+            show.episodes.push(episode);
+            let vm = detail_vm(&show, Some(&choice));
+            assert!(vm.audio_options.is_empty());
+            assert!(vm.subtitle_options.len() < 2);
+        }
     }
 }

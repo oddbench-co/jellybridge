@@ -24,7 +24,15 @@ CONF=${JB_TEST_CONFIG:-${TMPDIR:-/tmp}/jellybridge-parity-config}
 # NO_SESSION=1: a signed-out run (an empty config directory).
 if [ -n "${NO_SESSION:-}" ]; then CONF=$(mktemp -d); else
 [ -f "$CONF/jellybridge/session.json" ] || { echo "no test session: run use-session.sh"; exit 1; }; fi
-hyprctl eval "hl.exec_cmd('env XDG_CONFIG_HOME=$CONF JELLYBRIDGE_DEVICE_ID=jellybridge-parity-test JELLYBRIDGE_MUTE=1 JELLYBRIDGE_NO_PLAYBACK_REPORTS=1 JELLYBRIDGE_INPUT_SCRIPT=$SCRIPT RUST_LOG=jellybridge=debug ${EXTRA:-} $BIN > $LOG 2>&1', { workspace = '19 silent' })" >/dev/null
+# REPORTS=1 lets the app report playback, which moves resume points: only for
+# the throwaway server on this computer (scripts/track-test/server.sh).
+NO_REPORTS=JELLYBRIDGE_NO_PLAYBACK_REPORTS=1
+if [ -n "${REPORTS:-}" ]; then
+  jq -e '.serverUrl | test("^http://127\\.0\\.0\\.1:[0-9]+/?$")' "$CONF/jellybridge/session.json" >/dev/null \
+    || { echo "REPORTS=1 is only for a test server on 127.0.0.1"; hyprctl output remove JBTEST >/dev/null; exit 1; }
+  NO_REPORTS=
+fi
+hyprctl eval "hl.exec_cmd('env XDG_CONFIG_HOME=$CONF JELLYBRIDGE_DEVICE_ID=jellybridge-parity-test JELLYBRIDGE_MUTE=1 $NO_REPORTS JELLYBRIDGE_INPUT_SCRIPT=$SCRIPT RUST_LOG=jellybridge=debug ${EXTRA:-} $BIN > $LOG 2>&1', { workspace = '19 silent' })" >/dev/null
 for _ in $(seq 1 100); do
   hyprctl clients -j | jq -e '.[] | select(.class=="co.oddbench.JellyBridge" and .workspace.name=="19")' >/dev/null 2>&1 && break
   sleep 0.1

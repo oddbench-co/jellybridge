@@ -17,7 +17,8 @@ use super::{Screen, UiQueue, UiState, catalog, detail, images, login, player, st
 use crate::app::AppContext;
 use crate::features;
 use crate::features::detail::{DetailKind, DetailMessage, DetailTarget};
-use crate::services::player::{AspectMode, PlayerCommand, PlayerTrack, PlayerWorker};
+use crate::features::tracks::TrackType;
+use crate::services::player::{AspectMode, PlayerCommand, PlayerWorker};
 use crate::services::render::{RenderHost, VideoViewport};
 
 /// How long input must be quiet before the video render context is released
@@ -114,10 +115,8 @@ pub enum UiAction {
         id: String,
         favorite: bool,
     },
-    DetailTrack {
-        index: i32,
-        audio: bool,
-    },
+    /// An entry of the item page's audio or subtitle list was picked.
+    DetailTrack(TrackType, usize),
     OpenExternalUrl(String),
     /// The detail item's trailer: a local one plays, an online one opens.
     PlayTrailer(String),
@@ -424,8 +423,8 @@ impl JellyBridgeApp {
                 context,
                 DetailMessage::SetFavorite { id, favorite },
             ),
-            UiAction::DetailTrack { index, audio } => {
-                features::detail::select_detail_track(context, index, audio);
+            UiAction::DetailTrack(kind, index) => {
+                features::detail::select_detail_track(context, kind, index);
             }
             UiAction::OpenExternalUrl(url) => detail::open_external_url(url),
             UiAction::PlayTrailer(id) => features::playback::play_trailer(context, &id),
@@ -500,33 +499,13 @@ impl JellyBridgeApp {
                 }
             }
             UiAction::SelectAudio(index) => {
-                let selection = usize::try_from(index).ok().and_then(|index| {
-                    let tracks = context.player_tracks.lock().ok()?;
-                    Some((
-                        tracks.audio.get(index)?.clone(),
-                        tracks.preference_key.clone(),
-                    ))
-                });
-                if let Some((track, key)) = selection {
-                    send(PlayerCommand::SelectAudio(track.id));
-                    persist_track_preference_async(context, key, Some(track), None);
+                if let Ok(index) = usize::try_from(index) {
+                    features::playback::pick_audio(context, index);
                 }
             }
             UiAction::SelectSubtitle(index) => {
-                let selection = usize::try_from(index).ok().and_then(|index| {
-                    let tracks = context.player_tracks.lock().ok()?;
-                    let track = if index == 0 {
-                        None
-                    } else {
-                        Some(tracks.subtitles.get(index - 1)?.clone())
-                    };
-                    Some((track, tracks.preference_key.clone()))
-                });
-                if let Some((track, key)) = selection {
-                    send(PlayerCommand::SelectSubtitle(
-                        track.as_ref().map(|track| track.id),
-                    ));
-                    persist_track_preference_async(context, key, None, Some(track));
+                if let Ok(index) = usize::try_from(index) {
+                    features::playback::pick_subtitle(context, index);
                 }
             }
             UiAction::PlayNext => features::playback::play_adjacent(context, true),
@@ -557,6 +536,9 @@ impl JellyBridgeApp {
             .lock()
             .is_ok_and(|state| state.detail.is_active());
         self.state.screen = if has_detail {
+            // The page stayed as it was; its track lists may have been
+            // changed from the player.
+            detail::present_refresh(context, context.current_generation());
             Screen::Detail
         } else {
             Screen::Catalog
@@ -759,26 +741,4 @@ fn back_requested(ctx: &egui::Context, raw_input: &egui::RawInput) -> bool {
         } => !typing,
         _ => false,
     })
-}
-
-/// The settings store does blocking file I/O, so track preferences are
-/// persisted off the UI thread.
-fn persist_track_preference_async(
-    context: &AppContext,
-    key: Option<String>,
-    audio: Option<PlayerTrack>,
-    subtitle: Option<Option<PlayerTrack>>,
-) {
-    let store = context.settings_store.clone();
-    context.runtime.spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || {
-            features::playback::persist_player_track_preference(
-                &store,
-                key.as_deref(),
-                audio.as_ref(),
-                subtitle.as_ref().map(|track| track.as_ref()),
-            );
-        })
-        .await;
-    });
 }

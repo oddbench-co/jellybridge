@@ -17,7 +17,8 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::api;
+use crate::api::{self, ItemMediaStream};
+use crate::features::detail::StreamData;
 use crate::services::proxy::{PlaybackOrigin, ProxySession, start_proxy, strict_client};
 use crate::services::session::StoredSession;
 
@@ -92,6 +93,9 @@ pub struct PreparedPlayback {
     pub play_session_id: Option<String>,
     /// The tracks the server would start this user with.
     pub track_defaults: ServerTrackDefaults,
+    /// The source's audio and subtitle streams, for an item that was loaded
+    /// without them.
+    pub streams: Vec<StreamData>,
     proxy: ProxySession,
     /// Shared with the [`SubtitleFetcher`]: the directory outlives preparation
     /// now that subtitles are materialized after playback has already started,
@@ -184,7 +188,7 @@ pub async fn prepare_playback(
     for stream in source
         .media_streams
         .iter()
-        .filter(|stream| stream.is_external_text())
+        .filter(|stream| must_be_fetched(stream))
     {
         pending.push(PendingSubtitle {
             url: subtitle_url(&config, media_source_id, stream)?,
@@ -215,7 +219,11 @@ pub async fn prepare_playback(
                 .play_session_id
                 .clone()
                 .filter(|id| !id.is_empty()),
-            track_defaults: ServerTrackDefaults::from_source(source),
+            track_defaults: ServerTrackDefaults::new(
+                source.default_audio_stream_index,
+                source.default_subtitle_stream_index,
+            ),
+            streams: api::track_streams(&source.media_streams),
             proxy,
             _temporary_subtitles: temporary_subtitles.clone(),
         },
@@ -288,7 +296,7 @@ fn raw_stream_url(config: &PlaybackConfig, media_source_id: &str) -> Result<Url,
 fn subtitle_url(
     config: &PlaybackConfig,
     media_source_id: &str,
-    stream: &MediaStream,
+    stream: &ItemMediaStream,
 ) -> Result<Url, PlaybackError> {
     let mut url = if let Some(delivery_url) = stream.delivery_url.as_deref() {
         config
@@ -423,7 +431,7 @@ struct MediaSource {
     #[serde(rename = "SupportsDirectPlay", default)]
     supports_direct_play: bool,
     #[serde(rename = "MediaStreams", default)]
-    media_streams: Vec<MediaStream>,
+    media_streams: Vec<ItemMediaStream>,
     // The server's track choice for this user: the audio language preference
     // and the subtitle mode (Default, Smart, Only Forced, Always, None) from
     // the user's Jellyfin settings, applied to this source's streams. These
@@ -439,54 +447,32 @@ struct MediaSource {
 /// mode chose none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ServerTrackDefaults {
-    pub audio: Option<i64>,
-    pub subtitle: Option<i64>,
+    pub audio: Option<i32>,
+    pub subtitle: Option<i32>,
 }
 
 impl ServerTrackDefaults {
-    fn from_source(source: &MediaSource) -> Self {
-        let index = |value: Option<i32>| value.filter(|index| *index >= 0).map(i64::from);
+    /// From the server's own numbers, where a negative one means none.
+    pub fn new(audio: Option<i32>, subtitle: Option<i32>) -> Self {
+        let stream = |index: Option<i32>| index.filter(|index| *index >= 0);
         Self {
-            audio: index(source.default_audio_stream_index),
-            subtitle: index(source.default_subtitle_stream_index),
+            audio: stream(audio),
+            subtitle: stream(subtitle),
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct MediaStream {
-    #[serde(rename = "Index")]
-    index: i32,
-    #[serde(rename = "Type", default)]
-    kind: String,
-    #[serde(rename = "Codec")]
-    codec: Option<String>,
-    #[serde(rename = "Language")]
-    language: Option<String>,
-    #[serde(rename = "DisplayTitle")]
-    display_title: Option<String>,
-    #[serde(rename = "IsExternal", default)]
-    is_external: bool,
-    #[serde(rename = "IsTextSubtitleStream", default)]
-    is_text_subtitle: bool,
-    #[serde(rename = "DeliveryMethod")]
-    delivery_method: Option<String>,
-    #[serde(rename = "DeliveryUrl")]
-    delivery_url: Option<String>,
+/// Whether a subtitle has to be downloaded for mpv: only a text file beside
+/// the video. The server offers embedded text tracks the same way (it calls
+/// their delivery "External"), but mpv has those in the stream already, and
+/// the server would run ffmpeg over the whole file for each.
+fn must_be_fetched(stream: &ItemMediaStream) -> bool {
+    stream.kind.eq_ignore_ascii_case("subtitle") && stream.is_external && stream.is_text()
 }
 
-impl MediaStream {
-    fn is_external_text(&self) -> bool {
-        let has_text_codec = normalized(self.codec.as_deref())
-            .is_some_and(|codec| TEXT_SUBTITLE_CODECS.contains(&codec.as_str()));
-        self.kind.eq_ignore_ascii_case("subtitle")
-            && (self.is_text_subtitle || has_text_codec)
-            && (self.is_external
-                || self
-                    .delivery_method
-                    .as_deref()
-                    .is_some_and(|method| method.eq_ignore_ascii_case("external")))
-    }
+/// Whether a subtitle codec is one of text, which mpv can be handed as a file.
+pub fn is_text_subtitle_codec(codec: Option<&str>) -> bool {
+    normalized(codec).is_some_and(|codec| TEXT_SUBTITLE_CODECS.contains(&codec.as_str()))
 }
 
 fn normalized(value: Option<&str>) -> Option<String> {
@@ -741,6 +727,18 @@ mod tests {
                                                 {"Index": 0, "Type": "Video", "Codec": "vc1"},
                                                 {"Index": 1, "Type": "Audio", "Codec": "dts"},
                                                 {
+                                                    // Text inside the video, offered for download
+                                                    // the same way.
+                                                    "Index": 3,
+                                                    "Type": "Subtitle",
+                                                    "Codec": "subrip",
+                                                    "Language": "eng",
+                                                    "IsExternal": false,
+                                                    "IsTextSubtitleStream": true,
+                                                    "DeliveryMethod": "External",
+                                                    "DeliveryUrl": "/Videos/item/source/Subtitles/3/0/Stream.srt"
+                                                },
+                                                {
                                                     "Index": 2,
                                                     "Type": "Subtitle",
                                                     "Codec": "srt",
@@ -823,6 +821,15 @@ mod tests {
         assert_eq!(subtitle_hits.load(Ordering::Relaxed), 0);
         assert_eq!(fetcher.pending.len(), 1);
         assert_eq!(fetcher.pending[0].stream_index, 2);
+        // The streams come along, for an item that was loaded without.
+        assert_eq!(
+            prepared
+                .streams
+                .iter()
+                .map(|stream| stream.index)
+                .collect::<Vec<_>>(),
+            [1, 3, 2]
+        );
         assert_eq!(fetcher.pending[0].language.as_deref(), Some("eng"));
         assert_eq!(fetcher.pending[0].title.as_deref(), Some("English Signs"));
 

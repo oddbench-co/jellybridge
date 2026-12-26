@@ -1,20 +1,14 @@
-//! Playback orchestration: preparing a Jellyfin stream for the mpv worker and
-//! remembering per-title track preferences.
-
-use std::sync::{Arc, Mutex};
+//! Playback orchestration: preparing a Jellyfin stream for the mpv worker,
+//! starting it with the right tracks, and switching tracks while it plays.
 
 use crate::api::JellyfinApi;
-use crate::app::{AppContext, AppState};
-use crate::features::detail::{
-    DetailEffect, DetailItemData, DetailKind, DetailMessage, StreamData,
-};
+use crate::app::AppContext;
+use crate::features::detail::{DetailEffect, DetailItemData, DetailKind, DetailMessage};
 use crate::features::now_playing::{NowPlaying, PlayerOverlay, PreviousAction, previous_action};
-use crate::features::progress::{PlaybackReporter, ProgressReport, ReportTarget};
-use crate::services::playback::{
-    PlaybackConfig, ServerTrackDefaults, SubtitleFetcher, prepare_playback,
-};
+use crate::features::progress::{NO_SUBTITLE, ReportTarget, ReportedTracks};
+use crate::features::tracks::{self, TrackPick};
+use crate::services::playback::{PlaybackConfig, SubtitleFetcher, prepare_playback};
 use crate::services::player::{PlayerCommand, PlayerSubtitleFile, PlayerTrack};
-use crate::services::session::{SettingsStore, StoredSettings};
 use crate::ui;
 
 pub fn start_playback(context: &AppContext, from_start: bool) {
@@ -241,15 +235,94 @@ pub fn dismiss_up_next(context: &AppContext) {
     ui::player::present_overlay(context, PlayerOverlay::default());
 }
 
-fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool, origin: Origin) {
-    let Some(session) = context
+/// The viewer picked entry `index` of the player's audio menu.
+pub fn pick_audio(context: &AppContext, index: usize) {
+    let track = context
+        .player_tracks
+        .lock()
+        .ok()
+        .and_then(|tracks| tracks.audio.get(index).cloned());
+    let Some(track) = track else { return };
+    let _ = context
+        .player_sender
+        .send(PlayerCommand::SelectAudio(track.id));
+    let number = remember_track(context, &track, TrackPick::Audio);
+    context.reports.note_tracks(|tracks| tracks.audio = number);
+}
+
+/// The viewer picked entry `index` of the player's subtitle menu, which
+/// starts with "Off".
+pub fn pick_subtitle(context: &AppContext, index: usize) {
+    let Some(position) = index.checked_sub(1) else {
+        let _ = context
+            .player_sender
+            .send(PlayerCommand::SelectSubtitle(None));
+        remember_pick(context, TrackPick::Subtitle(None));
+        context
+            .reports
+            .note_tracks(|tracks| tracks.subtitle = Some(NO_SUBTITLE));
+        return;
+    };
+    let track = context
+        .player_tracks
+        .lock()
+        .ok()
+        .and_then(|tracks| tracks.subtitles.get(position).cloned());
+    let Some(track) = track else { return };
+    let _ = context
+        .player_sender
+        .send(PlayerCommand::SelectSubtitle(Some(track.id)));
+    let number = remember_track(context, &track, |number| TrackPick::Subtitle(Some(number)));
+    context
+        .reports
+        .note_tracks(|tracks| tracks.subtitle = number);
+}
+
+/// Remembers the pick of `track` and returns its number with the server.
+/// `None` for a track the server does not list: it plays, but there is
+/// nothing to describe it by.
+fn remember_track(
+    context: &AppContext,
+    track: &PlayerTrack,
+    pick: impl FnOnce(i32) -> TrackPick,
+) -> Option<i32> {
+    let number = i32::try_from(track.source_index?).ok()?;
+    remember_pick(context, pick(number)).then_some(number)
+}
+
+/// Whether the pick could be remembered.
+fn remember_pick(context: &AppContext, pick: TrackPick) -> bool {
+    let changed = context
         .state
         .lock()
         .ok()
-        .and_then(|state| state.api.as_ref().map(|api| api.session().clone()))
-    else {
-        return;
+        .and_then(|mut state| tracks::pick_in_player(&mut state, pick));
+    let remembered = changed.is_some();
+    if let Some(key) = changed {
+        tracks::save(context, key);
+    }
+    remembered
+}
+
+fn begin_playback(
+    context: &AppContext,
+    mut detail: DetailItemData,
+    from_start: bool,
+    origin: Origin,
+) {
+    // The choice as it is now: a pick made on the page a moment ago counts,
+    // although it may not have reached the settings file yet.
+    let (api, choice) = match context.state.lock() {
+        Ok(state) => (
+            state.api.clone(),
+            state
+                .track_choices
+                .get(&tracks::choice_key(&detail))
+                .cloned(),
+        ),
+        Err(_) => return,
     };
+    let Some(api) = api else { return };
     if !detail.playable {
         return;
     }
@@ -266,8 +339,7 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
         .filter(|runtime| *runtime > 0.0)
         .map(|runtime| runtime.max(initial_position))
         .unwrap_or(0.0);
-    let preference_key = playback_preference_key(&detail);
-    let config = match PlaybackConfig::from_session(&session, detail.id.clone()) {
+    let config = match PlaybackConfig::from_session(api.session(), detail.id.clone()) {
         Ok(config) => config,
         Err(error) => {
             ui::set_message(context, &error.to_string());
@@ -302,9 +374,6 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
     }
     let ctx = context.clone();
     context.runtime.spawn(async move {
-        // Settings are read here, off the UI thread, because the store does
-        // blocking file I/O.
-        let settings = ctx.settings_store.load().unwrap_or_default();
         let old = ctx.playback.lock().ok().and_then(|mut slot| slot.take());
         if let Some(old) = old {
             old.shutdown().await;
@@ -322,15 +391,22 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
         }
         match prepared {
             Ok((prepared, fetcher)) => {
-                let (audio_source_index, subtitle_source_index) =
-                    resolved_playback_sources(&detail, &settings, &prepared.track_defaults);
+                // Items from a list come without streams; everything from
+                // here on (the menus, remembering a pick) needs them.
+                if detail.streams.is_empty() {
+                    detail.streams.clone_from(&prepared.streams);
+                }
+                // The page's own view of the server's tracks comes first, so
+                // what it showed is what plays.
+                let start = tracks::start_tracks(
+                    &detail.streams,
+                    choice.as_ref(),
+                    detail.server_tracks.or(Some(prepared.track_defaults)),
+                );
                 // Doubles as this playback's identity: the proxy's secret path
                 // is fresh for every prepared stream.
                 let local_url = prepared.local_url.clone();
                 let uri = local_url.clone();
-                if let Ok(mut tracks) = ctx.player_tracks.lock() {
-                    tracks.preference_key = Some(preference_key);
-                }
                 let mut options = Vec::new();
                 if let Ok(mut state) = ctx.state.lock() {
                     let mut now = NowPlaying::new(detail.clone());
@@ -369,8 +445,8 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                         // fetched below, after playback has started, and
                         // attached as each one arrives.
                         subtitles: Vec::new(),
-                        audio_source_index,
-                        subtitle_source_index,
+                        audio_source_index: start.audio.map(i64::from),
+                        subtitle_source_index: start.subtitle.map(i64::from),
                         external_stream_indexes: detail
                             .streams
                             .iter()
@@ -390,18 +466,16 @@ fn begin_playback(context: &AppContext, detail: DetailItemData, from_start: bool
                 if let Ok(mut slot) = ctx.playback.lock() {
                     *slot = Some(prepared);
                 }
-                // Tell the server the previous item stopped before claiming
-                // the session for this one.
-                finish_report(&ctx.reporter, &ctx.state, &ctx.runtime, &ctx.refresh);
-                let start = ctx
-                    .reporter
-                    .lock()
-                    .ok()
-                    .map(|mut reporter| reporter.begin(target, initial_position));
-                if let Some(start) = start {
-                    send_start_report(&ctx.state, &ctx.runtime, start);
-                }
-                fetch_subtitles(&ctx, fetcher, local_url, subtitle_source_index);
+                ctx.reports.begin(
+                    api,
+                    target.clone(),
+                    initial_position,
+                    ReportedTracks {
+                        audio: start.audio,
+                        subtitle: Some(start.subtitle.unwrap_or(NO_SUBTITLE)),
+                    },
+                );
+                fetch_subtitles(&ctx, fetcher, local_url, target, start.subtitle);
             }
             Err(error) => {
                 ui::player::present_playback_failed(&ctx, error.to_string());
@@ -505,27 +579,26 @@ async fn wait_for_render_context(context: &AppContext) {
     }
 }
 
-/// Downloads the external text subtitles for a playback that is already on
-/// screen, attaching each to mpv as it lands.
-///
-/// Jellyfin delivers an embedded text track through the same route as a sidecar
-/// file and extracts it with ffmpeg on demand, which on a large remux takes
-/// minutes. Waiting for that before handing mpv a URL is what made the first
-/// play of a title sit on the loading overlay, so it happens here instead, and
-/// a subtitle that never arrives costs nothing but its own absence.
+/// Downloads the subtitle files beside the video for a playback that is
+/// already on screen, attaching each to mpv as it lands: the one it starts
+/// with (`wanted`) first. Playback does not wait for them, and one that never
+/// arrives costs nothing but its own absence.
 fn fetch_subtitles(
     context: &AppContext,
-    fetcher: SubtitleFetcher,
+    mut fetcher: SubtitleFetcher,
     local_url: String,
-    subtitle_source_index: Option<i64>,
+    target: ReportTarget,
+    wanted: Option<i32>,
 ) {
     if fetcher.pending.is_empty() {
         return;
     }
+    fetcher
+        .pending
+        .sort_by_key(|pending| Some(pending.stream_index) != wanted);
     let ctx = context.clone();
     context.runtime.spawn(async move {
-        // Sequentially: every request starts a server-side ffmpeg pass over the
-        // same source file, so running them at once only makes both slower.
+        // One at a time, to leave the connection to the video.
         for pending in &fetcher.pending {
             // Generation is not the right guard here -- an unrelated catalog
             // refresh bumps it -- so this asks the only question that matters:
@@ -552,19 +625,23 @@ fn fetch_subtitles(
                         stream_index = pending.stream_index,
                         "could not materialize subtitle"
                     );
+                    if Some(pending.stream_index) == wanted {
+                        ctx.reports
+                            .note_missing_subtitle(&target, pending.stream_index);
+                    }
                     continue;
                 }
             };
             if ctx
                 .player_sender
                 .send(PlayerCommand::AddSubtitle {
+                    uri: local_url.clone(),
                     subtitle: PlayerSubtitleFile {
                         path: subtitle.path,
-                        source_index: Some(i64::from(subtitle.stream_index)),
+                        source_index: i64::from(subtitle.stream_index),
                         language: subtitle.language,
                         title: subtitle.title,
                     },
-                    preferred_source_index: subtitle_source_index,
                 })
                 .is_err()
             {
@@ -575,157 +652,6 @@ fn fetch_subtitles(
     });
 }
 
-/// Reporting is best-effort: a failed report must never interrupt playback, so
-/// each one is spawned and its error only logged.
-fn api_of(state: &Arc<Mutex<AppState>>) -> Option<JellyfinApi> {
-    let api = state.lock().ok()?.api.clone();
-    if api.is_none() {
-        // Reporting silently doing nothing is exactly the failure that is hard
-        // to notice, so say so rather than just returning.
-        tracing::warn!("no Jellyfin client available; playback was not reported");
-    }
-    api
-}
-
-pub fn send_start_report(
-    state: &Arc<Mutex<AppState>>,
-    runtime: &tokio::runtime::Handle,
-    report: ProgressReport,
-) {
-    let Some(api) = api_of(state) else { return };
-    runtime.spawn(async move {
-        match api
-            .report_playback_start(&report.target, report.position_seconds)
-            .await
-        {
-            Ok(()) => tracing::info!(
-                item = %report.target.item_id,
-                position = report.position_seconds,
-                "reported playback start"
-            ),
-            Err(error) => tracing::warn!(%error, "could not report playback start"),
-        }
-    });
-}
-
-pub fn send_progress_report(
-    state: &Arc<Mutex<AppState>>,
-    runtime: &tokio::runtime::Handle,
-    report: ProgressReport,
-) {
-    let Some(api) = api_of(state) else { return };
-    runtime.spawn(async move {
-        match api
-            .report_playback_progress(&report.target, report.position_seconds, report.paused)
-            .await
-        {
-            Ok(()) => tracing::debug!(
-                item = %report.target.item_id,
-                position = report.position_seconds,
-                paused = report.paused,
-                "reported playback progress"
-            ),
-            Err(error) => tracing::warn!(%error, "could not report playback progress"),
-        }
-    });
-}
-
-/// Reports the stop, then wakes `refresh`: the server decides from this
-/// report whether the item counts as watched, so re-reading before it lands
-/// would show the old state.
-pub fn send_stop_report(
-    state: &Arc<Mutex<AppState>>,
-    runtime: &tokio::runtime::Handle,
-    refresh: &Arc<tokio::sync::Notify>,
-    target: ReportTarget,
-    position_seconds: f64,
-) {
-    let Some(api) = api_of(state) else { return };
-    let refresh = refresh.clone();
-    runtime.spawn(async move {
-        match api.report_playback_stopped(&target, position_seconds).await {
-            Ok(()) => tracing::info!(
-                item = %target.item_id,
-                position = position_seconds,
-                "reported playback stop"
-            ),
-            Err(error) => tracing::warn!(%error, "could not report playback stop"),
-        }
-        refresh.notify_one();
-    });
-}
-
-/// Ends the reported session, if one is open. Safe to call more than once --
-/// `finish` clears the target, so the stop reaches the server exactly once.
-pub fn finish_report(
-    reporter: &Arc<Mutex<PlaybackReporter>>,
-    state: &Arc<Mutex<AppState>>,
-    runtime: &tokio::runtime::Handle,
-    refresh: &Arc<tokio::sync::Notify>,
-) {
-    let finished = reporter.lock().ok().and_then(|mut r| r.finish());
-    if let Some((target, position)) = finished {
-        send_stop_report(state, runtime, refresh, target, position);
-    }
-}
-
-/// The audio and subtitle streams a playback starts with, as Jellyfin stream
-/// indexes: the choice remembered for this title, else the server's default
-/// for the user (their language preferences and subtitle mode, as
-/// jellyfin-web uses), else the stream flagged default. The subtitle is
-/// always decided here, `-1` meaning none: left undecided, mpv would apply
-/// its own selection rules and the menu could not show what it picked.
-pub fn resolved_playback_sources(
-    item: &DetailItemData,
-    settings: &StoredSettings,
-    defaults: &ServerTrackDefaults,
-) -> (Option<i64>, Option<i64>) {
-    let audio = item
-        .streams
-        .iter()
-        .filter(|stream| stream.kind.eq_ignore_ascii_case("audio"))
-        .collect::<Vec<_>>();
-    let subtitles = item
-        .streams
-        .iter()
-        .filter(|stream| stream.kind.eq_ignore_ascii_case("subtitle"))
-        .collect::<Vec<_>>();
-    let preference = settings
-        .playback_preferences
-        .get(&playback_preference_key(item));
-    let selected_audio = preference
-        .and_then(|preference| {
-            best_preference_match(&audio, &preference.audio_language, &preference.audio_title)
-        })
-        .and_then(|index| audio.get(index))
-        .map(|stream| i64::from(stream.index))
-        .or(defaults.audio)
-        .or_else(|| {
-            audio
-                .iter()
-                .find(|stream| stream.is_default)
-                .or_else(|| audio.first())
-                .map(|stream| i64::from(stream.index))
-        });
-    let selected_subtitle = if preference.is_some_and(|preference| preference.subtitles_disabled) {
-        Some(-1)
-    } else {
-        preference
-            .and_then(|preference| {
-                best_preference_match(
-                    &subtitles,
-                    &preference.subtitle_language,
-                    &preference.subtitle_title,
-                )
-            })
-            .and_then(|index| subtitles.get(index))
-            .map(|stream| i64::from(stream.index))
-            .or(defaults.subtitle)
-            .or(Some(-1))
-    };
-    (selected_audio, selected_subtitle)
-}
-
 pub fn stop_remote_playback(context: &AppContext) {
     if let Ok(mut state) = context.state.lock() {
         state.queue = None;
@@ -733,12 +659,7 @@ pub fn stop_remote_playback(context: &AppContext) {
     if let Ok(mut state) = context.state.lock() {
         state.now_playing = None;
     }
-    finish_report(
-        &context.reporter,
-        &context.state,
-        &context.runtime,
-        &context.refresh,
-    );
+    context.reports.finish();
     let remote = context
         .playback
         .lock()
@@ -747,97 +668,6 @@ pub fn stop_remote_playback(context: &AppContext) {
     if let Some(remote) = remote {
         context.runtime.spawn(remote.shutdown());
     }
-}
-
-pub fn playback_preference_key(item: &DetailItemData) -> String {
-    match item.kind {
-        DetailKind::Episode => {
-            if let Some(id) = item.series_id.as_ref() {
-                format!("series:{id}")
-            } else if let Some(id) = item.season_id.as_ref() {
-                format!("season:{id}")
-            } else if let Some(id) = item.parent_id.as_ref() {
-                format!("item:{id}")
-            } else {
-                format!("item:{}", item.id)
-            }
-        }
-        DetailKind::Movie => format!("movie:{}", item.id),
-        _ => format!("item:{}", item.id),
-    }
-}
-
-pub fn persist_player_track_preference(
-    store: &SettingsStore,
-    key: Option<&str>,
-    audio: Option<&PlayerTrack>,
-    subtitle: Option<Option<&PlayerTrack>>,
-) {
-    let Some(key) = key else { return };
-    let settings = match store.load() {
-        Ok(settings) => settings,
-        Err(error) => {
-            tracing::warn!(%error, "playback preference could not be loaded");
-            return;
-        }
-    };
-    let mut preference = settings
-        .playback_preferences
-        .get(key)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(track) = audio {
-        preference.audio_language = clean_preference(&track.language);
-        preference.audio_title = clean_preference(&track.title);
-    }
-    if let Some(track) = subtitle {
-        if let Some(track) = track {
-            preference.subtitle_language = clean_preference(&track.language);
-            preference.subtitle_title = clean_preference(&track.title);
-            preference.subtitles_disabled = false;
-        } else {
-            preference.subtitles_disabled = true;
-        }
-    }
-    if let Err(error) = store.save_playback_preference(key, preference) {
-        tracing::warn!(%error, "playback preference could not be saved");
-    }
-}
-
-pub fn best_preference_match<T>(
-    streams: &[T],
-    language: &Option<String>,
-    title: &Option<String>,
-) -> Option<usize>
-where
-    T: std::borrow::Borrow<StreamData>,
-{
-    let language = normalized_preference(language);
-    let title = normalized_preference(title);
-    if language.is_none() && title.is_none() {
-        return None;
-    }
-    streams
-        .iter()
-        .enumerate()
-        .map(|(index, stream)| {
-            let stream = stream.borrow();
-            let mut score = 0;
-            if language.is_some() && normalized_preference(&stream.language) == language {
-                score += 4;
-            }
-            if title.is_some() && normalized_preference(&stream.title) == title {
-                score += 2;
-            }
-            (index, score)
-        })
-        .filter(|(_, score)| *score > 0)
-        .max_by_key(|(_, score)| *score)
-        .map(|(index, _)| index)
-}
-
-fn normalized_preference(value: &Option<String>) -> Option<String> {
-    clean_preference(value).map(|value| value.to_lowercase())
 }
 
 /// The player's title lines, as Jellyfin shows them: an episode leads with
@@ -885,14 +715,6 @@ pub fn player_title(item: &DetailItemData) -> PlayerTitle {
     }
 }
 
-pub fn clean_preference(value: &Option<String>) -> Option<String> {
-    value
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,7 +733,6 @@ mod tests {
         assert_eq!(queue_neighbours(Some(&queue), "z"), None);
         assert_eq!(queue_neighbours(None, "a"), None);
     }
-    use crate::services::session::StoredPlaybackPreference;
 
     #[test]
     fn episodes_title_the_player_with_series_and_episode_number() {
@@ -934,180 +755,5 @@ mod tests {
         assert_eq!(title.title, "Alien (1979)");
         assert_eq!(title.item_id, "movie-1");
         assert!(title.favorite);
-    }
-
-    #[test]
-    fn episode_preferences_are_scoped_to_the_series() {
-        let mut episode = DetailItemData::fixture("episode-1", DetailKind::Episode);
-        episode.series_id = Some("series-1".into());
-
-        assert_eq!(playback_preference_key(&episode), "series:series-1");
-    }
-
-    #[test]
-    fn stored_language_preferences_resolve_to_jellyfin_source_indexes() {
-        let mut episode = DetailItemData::fixture("episode-1", DetailKind::Episode);
-        episode.series_id = Some("series-1".into());
-        episode.streams = vec![
-            StreamData {
-                index: 4,
-                kind: "Audio".into(),
-                label: "ENG".into(),
-                language: Some("eng".into()),
-                title: Some("Stereo".into()),
-                codec: Some("aac".into()),
-                is_default: true,
-                is_external: false,
-            },
-            StreamData {
-                index: 9,
-                kind: "Audio".into(),
-                label: "JPN".into(),
-                language: Some("jpn".into()),
-                title: Some("5.1".into()),
-                codec: Some("aac".into()),
-                is_default: false,
-                is_external: false,
-            },
-            StreamData {
-                index: 12,
-                kind: "Subtitle".into(),
-                label: "ENG Signs".into(),
-                language: Some("eng".into()),
-                title: Some("Signs".into()),
-                codec: Some("srt".into()),
-                is_default: false,
-                is_external: false,
-            },
-        ];
-        let mut settings = StoredSettings::default();
-        settings.playback_preferences.insert(
-            "series:series-1".into(),
-            StoredPlaybackPreference {
-                audio_language: Some("JPN".into()),
-                audio_title: None,
-                subtitle_language: Some("eng".into()),
-                subtitle_title: Some("Signs".into()),
-                subtitles_disabled: false,
-            },
-        );
-
-        // The remembered choice beats the server's default.
-        let defaults = ServerTrackDefaults {
-            audio: Some(4),
-            subtitle: None,
-        };
-        assert_eq!(
-            resolved_playback_sources(&episode, &settings, &defaults),
-            (Some(9), Some(12))
-        );
-    }
-
-    #[test]
-    fn without_a_remembered_choice_the_servers_defaults_are_played() {
-        let mut movie = DetailItemData::fixture("movie-1", DetailKind::Movie);
-        movie.streams = vec![
-            StreamData {
-                index: 1,
-                kind: "Audio".into(),
-                label: "English".into(),
-                language: Some("eng".into()),
-                title: None,
-                codec: Some("aac".into()),
-                is_default: true,
-                is_external: false,
-            },
-            StreamData {
-                index: 2,
-                kind: "Audio".into(),
-                label: "German".into(),
-                language: Some("ger".into()),
-                title: None,
-                codec: Some("aac".into()),
-                is_default: false,
-                is_external: false,
-            },
-            StreamData {
-                index: 3,
-                kind: "Subtitle".into(),
-                label: "English".into(),
-                language: Some("eng".into()),
-                title: None,
-                codec: Some("srt".into()),
-                is_default: true,
-                is_external: false,
-            },
-            StreamData {
-                index: 4,
-                kind: "Subtitle".into(),
-                label: "German".into(),
-                language: Some("ger".into()),
-                title: None,
-                codec: Some("srt".into()),
-                is_default: false,
-                is_external: false,
-            },
-        ];
-        let settings = StoredSettings::default();
-
-        // The server applied the user's language preferences and subtitle
-        // mode; its pick wins over the streams' default flags.
-        let defaults = ServerTrackDefaults {
-            audio: Some(2),
-            subtitle: Some(4),
-        };
-        assert_eq!(
-            resolved_playback_sources(&movie, &settings, &defaults),
-            (Some(2), Some(4))
-        );
-        // The server chose no subtitle (say, subtitle mode "None"): that is
-        // an explicit "off", never left for mpv to decide.
-        let defaults = ServerTrackDefaults {
-            audio: Some(2),
-            subtitle: None,
-        };
-        assert_eq!(
-            resolved_playback_sources(&movie, &settings, &defaults),
-            (Some(2), Some(-1))
-        );
-        // Nothing from the server at all: the default-flagged audio, and
-        // still no subtitle.
-        assert_eq!(
-            resolved_playback_sources(&movie, &settings, &ServerTrackDefaults::default()),
-            (Some(1), Some(-1))
-        );
-    }
-
-    #[test]
-    fn stored_subtitle_off_choice_is_applied_explicitly() {
-        let mut movie = DetailItemData::fixture("movie-1", DetailKind::Movie);
-        movie.streams.push(StreamData {
-            index: 5,
-            kind: "Subtitle".into(),
-            label: "English".into(),
-            language: Some("eng".into()),
-            title: None,
-            codec: Some("srt".into()),
-            is_default: true,
-            is_external: false,
-        });
-        let mut settings = StoredSettings::default();
-        settings.playback_preferences.insert(
-            "movie:movie-1".into(),
-            StoredPlaybackPreference {
-                subtitles_disabled: true,
-                ..StoredPlaybackPreference::default()
-            },
-        );
-
-        // Even though the server would start this subtitle.
-        let defaults = ServerTrackDefaults {
-            audio: None,
-            subtitle: Some(5),
-        };
-        assert_eq!(
-            resolved_playback_sources(&movie, &settings, &defaults).1,
-            Some(-1)
-        );
     }
 }

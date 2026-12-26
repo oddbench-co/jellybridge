@@ -52,8 +52,12 @@ Screenshots use Jellyfin's [public demo server](https://demo.jellyfin.org).
   intros, recaps and outros where the server has detected them. While a
   video plays your computer stays awake: no screen lock, blanking or sleep
   until you pause.
-- **Progress that syncs**: positions, watched state and favorites are saved
-  on the server, so you can continue on any other device.
+- **Your languages, remembered**: pick audio and subtitles once, on the item
+  page or while watching, and the title starts with them again. In a series
+  the latest pick counts for every episode.
+- **Progress that syncs**: positions, watched state, favorites and the audio
+  and subtitles in use are saved on the server, so you can continue on any
+  other device.
 - **Playlists and collections**: add items to them from any item's menu.
 - **Sign-in** with a password or Quick Connect, and you stay signed in.
 - **Settings** for profile, display, Home sections, playback and subtitle

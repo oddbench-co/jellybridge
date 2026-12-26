@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -47,10 +48,22 @@ pub struct StoredPlaybackPreference {
     pub audio_language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_title: Option<String>,
+    /// Which of several tracks that look the same, from 0; left out for the
+    /// first. The same goes for `subtitle_place`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_place: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle_language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtitle_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_place: Option<u32>,
+    /// The kind of subtitle. Files written before these existed say it only
+    /// in the title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_forced: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_hearing_impaired: Option<bool>,
     pub subtitles_disabled: bool,
 }
 
@@ -74,6 +87,10 @@ pub struct SessionStore {
 #[derive(Clone)]
 pub struct SettingsStore {
     path: PathBuf,
+    /// Held while one part of the file is changed: every save reads the whole
+    /// file, so two at once would lose one of the changes. It is held during
+    /// disk I/O, so the window's thread must never save.
+    writing: Arc<Mutex<()>>,
 }
 
 impl SessionStore {
@@ -178,12 +195,16 @@ impl SettingsStore {
     pub fn for_current_user() -> Result<Self, SessionError> {
         Ok(Self {
             path: config_directory()?.join("settings.json"),
+            writing: Arc::default(),
         })
     }
 
     #[cfg(test)]
     fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            writing: Arc::default(),
+        }
     }
 
     pub fn load(&self) -> Result<StoredSettings, SessionError> {
@@ -216,9 +237,7 @@ impl SettingsStore {
         &self,
         grids: HashMap<String, StoredGridSettings>,
     ) -> Result<(), SessionError> {
-        let mut settings = self.load()?;
-        settings.grid_settings = grids;
-        self.save(&settings)
+        self.change(|settings| settings.grid_settings = grids)
     }
 
     /// Replaces the device-only settings with `device`.
@@ -226,20 +245,30 @@ impl SettingsStore {
         &self,
         device: HashMap<String, String>,
     ) -> Result<(), SessionError> {
-        let mut settings = self.load()?;
-        settings.device = device;
-        self.save(&settings)
+        self.change(|settings| settings.device = device)
     }
 
+    /// Saves the choice under `key`. `current` is asked for it only once no
+    /// other save is running, so the last save always writes the last choice.
     pub fn save_playback_preference(
         &self,
         key: &str,
-        preference: StoredPlaybackPreference,
+        current: impl FnOnce() -> Option<StoredPlaybackPreference>,
     ) -> Result<(), SessionError> {
+        self.change(|settings| {
+            if let Some(preference) = current() {
+                settings
+                    .playback_preferences
+                    .insert(key.to_owned(), preference);
+            }
+        })
+    }
+
+    fn change(&self, change: impl FnOnce(&mut StoredSettings)) -> Result<(), SessionError> {
+        let _writing: MutexGuard<'_, ()> =
+            self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut settings = self.load()?;
-        settings
-            .playback_preferences
-            .insert(key.to_owned(), preference);
+        change(&mut settings);
         self.save(&settings)
     }
 
@@ -558,11 +587,17 @@ mod tests {
             audio_title: Some("5.1".into()),
             subtitle_language: Some("eng".into()),
             subtitle_title: Some("Signs & Songs".into()),
-            subtitles_disabled: false,
+            subtitle_place: Some(1),
+            subtitle_forced: Some(true),
+            subtitle_hearing_impaired: Some(false),
+            ..StoredPlaybackPreference::default()
         };
 
         store
-            .save_playback_preference("series:show-1", preference.clone())
+            .save_playback_preference("series:show-1", || Some(preference.clone()))
+            .unwrap();
+        store
+            .save_playback_preference("movie:old", || Some(StoredPlaybackPreference::default()))
             .unwrap();
 
         let loaded = store.load().unwrap();
@@ -577,10 +612,47 @@ mod tests {
             value["playbackPreferences"]["series:show-1"]["audioLanguage"],
             "jpn"
         );
+        let stored = &value["playbackPreferences"]["series:show-1"];
+        assert_eq!(stored["subtitlesDisabled"], false);
+        assert_eq!(stored["subtitleForced"], true);
+        assert_eq!(stored["subtitleHearingImpaired"], false);
+        assert_eq!(stored["subtitlePlace"], 1);
+        // What is not known is left out, as in the files of earlier versions.
+        assert!(stored.get("audioPlace").is_none());
         assert_eq!(
-            value["playbackPreferences"]["series:show-1"]["subtitlesDisabled"],
-            false
+            value["playbackPreferences"]["movie:old"],
+            serde_json::json!({"subtitlesDisabled": false})
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Every save rewrites the whole file, so two at once would each undo the
+    /// other's change.
+    #[test]
+    fn saves_at_the_same_time_lose_nothing() {
+        let directory = test_directory("concurrent-settings");
+        let store = SettingsStore::at(directory.join("settings.json"));
+        std::thread::scope(|scope| {
+            for writer in 0..8 {
+                let store = store.clone();
+                scope.spawn(move || {
+                    store
+                        .save_playback_preference(&format!("movie:{writer}"), || {
+                            Some(StoredPlaybackPreference::default())
+                        })
+                        .unwrap();
+                });
+            }
+            let grids = store.clone();
+            scope.spawn(move || {
+                grids
+                    .save_device_settings(HashMap::from([("theme".into(), "dark".into())]))
+                    .unwrap();
+            });
+        });
+        let settings = store.load().unwrap();
+        assert_eq!(settings.playback_preferences.len(), 8);
+        assert_eq!(settings.device["theme"], "dark");
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -191,6 +191,32 @@ tile shows it, and it made every saved Home look stale.
 *Result.* Launch to content 262 → 102 ms (median of six interleaved launches);
 the fresh Home is confirmed ~180 ms later with no visible change.
 
+### Only subtitle files are downloaded (`services/playback.rs::must_be_fetched`)
+
+*Symptom.* Every play had the server run ffmpeg over the whole video, once
+for each text subtitle inside it.
+*Measurement.* The server offers embedded text subtitles for download the same
+way as files beside the video: all 141 in a sample of twelve titles. JellyBridge
+fetched every one, although mpv has them in the stream already.
+*Fix.* Only files beside the video are fetched, the one to start with first.
+*Result.* No ffmpeg pass on the server, and an embedded subtitle shows from
+the first line instead of when its copy arrives. Time to the first picture is
+unchanged: playback never waited for them.
+
+### Subtitles wait for the first picture (`services/player.rs::start_subtitles`)
+
+*Symptom.* In half the plays the first picture came one display frame later
+than in the others, once the subtitle to start with was attached first.
+*Measurement.* mpv's own log (`JELLYBRIDGE_MPV_OPTIONS=log-file=…`): switching
+a text subtitle on sets up its fonts, 3–13 ms in which mpv does nothing else.
+Attached as soon as the file had opened, it raced with the first picture.
+*Fix.* The position, the audio and "no subtitle" are set when the file has
+opened; the subtitle files follow when mpv says the first picture is out.
+*Result.* First picture 57–59 ms after the file has opened, where every other
+play took 74; the player reports "loaded" 85 ms after Play instead of 93, and
+mpv's own pick of a subtitle never shows. (The first play after launch takes
+longer, 54–71 ms, before and after.)
+
 ### Artwork reaches the GPU a megabyte a frame (`ImageCache::upload_ready`)
 
 *Symptom.* With the larger Home, frames over the 240 Hz budget (4.2 ms)
@@ -298,4 +324,5 @@ Hyprland headless output:
 `scripts/parity/app-shot.sh` does all of this for one run (headless output
 on workspace 19, muted, no reports, the parity test session); pass
 `EXTRA="JELLYBRIDGE_MEASURE=10"` for a report and `BIN=` for another build,
-so two builds can be measured interleaved.
+so two builds can be measured interleaved. `REPORTS=1` lets it report playback,
+only to the throwaway server of `scripts/track-test/server.sh`.

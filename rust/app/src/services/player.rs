@@ -35,6 +35,7 @@ pub enum PlayerCommand {
         start_seconds: f64,
         subtitles: Vec<PlayerSubtitleFile>,
         audio_source_index: Option<i64>,
+        /// `None` starts without subtitles.
         subtitle_source_index: Option<i64>,
         /// Jellyfin's indexes of the item's external streams (subtitle and
         /// audio files beside the video). Jellyfin counts them among the
@@ -44,10 +45,10 @@ pub enum PlayerCommand {
     },
     /// Attaches a subtitle that finished downloading after playback began.
     AddSubtitle {
+        /// The `uri` of the [`Self::Load`] it belongs to: by the time it
+        /// arrives another file may be playing.
+        uri: String,
         subtitle: PlayerSubtitleFile,
-        /// The subtitle preference already resolved for this playback, so the
-        /// worker picks the same `sub-add` flag [`finish_load`] would have.
-        preferred_source_index: Option<i64>,
     },
     /// mpv properties from the user's settings (audio channels, subtitle
     /// look), applied as they are.
@@ -75,6 +76,7 @@ pub enum PlayerCommand {
 pub struct PlayerTrack {
     pub id: i64,
     pub label: String,
+    /// Jellyfin's stream index, of embedded tracks and added files alike.
     pub source_index: Option<i64>,
     pub language: Option<String>,
     pub title: Option<String>,
@@ -84,7 +86,7 @@ pub struct PlayerTrack {
 #[derive(Clone, Debug)]
 pub struct PlayerSubtitleFile {
     pub path: PathBuf,
-    pub source_index: Option<i64>,
+    pub source_index: i64,
     pub language: Option<String>,
     pub title: Option<String>,
 }
@@ -140,6 +142,7 @@ impl std::fmt::Display for HardwareDecodePath {
 
 #[derive(Clone, Debug)]
 pub enum PlayerEvent {
+    /// The first picture is out.
     Loaded,
     Paused(bool),
     Volume(f64),
@@ -522,9 +525,7 @@ fn mpv_handle_of(mpv: &Mpv) -> NonNull<mpv_handle> {
 
 struct PendingLoad {
     start_seconds: f64,
-    subtitles: Vec<PlayerSubtitleFile>,
     audio_source_index: Option<i64>,
-    subtitle_source_index: Option<i64>,
 }
 
 fn worker_loop(
@@ -601,25 +602,12 @@ fn worker_loop(
             match event {
                 Ok(Event::FileLoaded) => {
                     if let Some(load) = load_state.pending_load.take()
-                        && let Err(error) =
-                            finish_load(&mpv, load, &load_state.external_stream_indexes)
+                        && let Err(error) = prepare_start(&mpv, &load, &load_state)
                     {
                         event_sink(PlayerEvent::Error(format!(
                             "post-load setup failed: {error}"
                         )));
                     }
-                    tracing::info!("libmpv loaded media");
-                    let hardware = mpv
-                        .get_string("hwdec-current")
-                        .map(|value| classify_hwdec(&value))
-                        .unwrap_or(HardwareDecodePath::Software);
-                    tracing::info!(decode_path = %hardware, "classified libmpv decode path");
-                    loaded = true;
-                    poll_now = true;
-                    event_sink(PlayerEvent::Loaded);
-                    event_sink(PlayerEvent::HardwarePath(hardware));
-                    event_sink(read_tracks(&mpv, &load_state.external_stream_indexes));
-                    event_sink(read_chapters(&mpv));
                 }
                 Ok(Event::PropertyChange {
                     name: "pause",
@@ -687,9 +675,31 @@ fn worker_loop(
                     tracing::info!("libmpv reached the end of the media");
                     event_sink(PlayerEvent::Ended);
                 }
-                // A seek while paused moves the position without the clock
-                // running: report where it landed.
-                Ok(Event::PlaybackRestart) => poll_now = true,
+                // The first picture is out, or the one a seek led to. A seek
+                // while paused moves the position without the clock running:
+                // report where it landed.
+                Ok(Event::PlaybackRestart) => {
+                    poll_now = true;
+                    let Some(subtitles) = load_state.take_subtitles_to_start() else {
+                        continue;
+                    };
+                    tracing::info!("libmpv loaded media");
+                    let hardware = mpv
+                        .get_string("hwdec-current")
+                        .map(|value| classify_hwdec(&value))
+                        .unwrap_or(HardwareDecodePath::Software);
+                    tracing::info!(decode_path = %hardware, "classified libmpv decode path");
+                    loaded = true;
+                    event_sink(PlayerEvent::Loaded);
+                    event_sink(PlayerEvent::HardwarePath(hardware));
+                    if let Err(error) = start_subtitles(&mpv, &subtitles, &mut load_state) {
+                        event_sink(PlayerEvent::Error(format!(
+                            "post-load setup failed: {error}"
+                        )));
+                    }
+                    event_sink(read_tracks(&mpv, &load_state));
+                    event_sink(read_chapters(&mpv));
+                }
                 Ok(Event::Shutdown) => break 'worker,
                 Ok(_) => {}
                 Err(error) => {
@@ -754,11 +764,86 @@ fn configure_observers(mpv: &Mpv) -> Result<(), libmpv::Error> {
 struct LoadState {
     /// Set by `Load`, taken by FileLoaded.
     pending_load: Option<PendingLoad>,
+    /// The subtitle files that are here before the first picture is, which
+    /// they wait for; `None` from then on. See [`start_subtitles`].
+    waiting_subtitles: Option<Vec<PlayerSubtitleFile>>,
+    /// From `Load`: which file this is about. Empty when stopped.
+    uri: String,
+    /// From `Load`: the Jellyfin index of the subtitle to start with, which
+    /// may still be on its way as a file.
+    wanted_subtitle: Option<i64>,
     /// The user chose a subtitle track (or none) since this file loaded, so
     /// a subtitle that finishes downloading later must not override that.
     subtitle_chosen: bool,
     /// From `Load`, for the whole file: see [`jellyfin_stream_index`].
     external_stream_indexes: Vec<i64>,
+    /// The subtitle files added so far: path and Jellyfin index.
+    added_subtitles: Vec<(String, i64)>,
+}
+
+impl LoadState {
+    /// Adds a subtitle file to the playing video, switched on if it is the
+    /// one to start with and the viewer has not picked anything since.
+    fn add_subtitle(
+        &mut self,
+        mpv: &Mpv,
+        subtitle: &PlayerSubtitleFile,
+    ) -> Result<(), libmpv::Error> {
+        let Some(path) = subtitle.path.to_str() else {
+            return Ok(());
+        };
+        self.added_subtitles
+            .push((path.to_owned(), subtitle.source_index));
+        let flag = self.sub_add_flag(subtitle.source_index);
+        let title = subtitle.title.as_deref().unwrap_or("");
+        let language = subtitle.language.as_deref().unwrap_or("");
+        tracing::debug!(
+            flag,
+            source_index = subtitle.source_index,
+            "adding a subtitle file"
+        );
+        mpv.command(&["sub-add", path, flag, title, language])
+    }
+
+    /// The subtitle files to add now that mpv says playback (re)started: once
+    /// for each file, and not for the last sign of the one before it, which
+    /// can still arrive while this one is opening.
+    fn take_subtitles_to_start(&mut self) -> Option<Vec<PlayerSubtitleFile>> {
+        if self.pending_load.is_some() {
+            return None;
+        }
+        self.waiting_subtitles.take()
+    }
+
+    /// mpv's `sub-add` selection flag for a subtitle file.
+    ///
+    /// Every file but the one to start with is added with `auto`, which mpv
+    /// defines as "don't select the subtitle" once playback has started (both
+    /// add paths run after FileLoaded). The other flag, `cached`, is *not* a
+    /// quiet add: mpv's manual defines it as "select the subtitle",
+    /// deduplicated by file name, so using it here turned every subtitle on as
+    /// it finished downloading, even for someone who had them off.
+    fn sub_add_flag(&self, source_index: i64) -> &'static str {
+        if !self.subtitle_chosen && self.wanted_subtitle == Some(source_index) {
+            "select"
+        } else {
+            "auto"
+        }
+    }
+
+    /// Jellyfin's index for one of mpv's tracks: an added file by its path,
+    /// an embedded track by its place in the container.
+    fn source_index(&self, external_filename: Option<&str>, ff_index: Option<i64>) -> Option<i64> {
+        match external_filename {
+            Some(path) => self
+                .added_subtitles
+                .iter()
+                .find(|(added, _)| added == path)
+                .map(|(_, index)| *index),
+            None => ff_index
+                .map(|ff_index| jellyfin_stream_index(ff_index, &self.external_stream_indexes)),
+        }
+    }
 }
 
 fn apply_command(
@@ -767,7 +852,6 @@ fn apply_command(
     state: &mut LoadState,
     event_sink: &impl Fn(PlayerEvent),
 ) -> Result<(), libmpv::Error> {
-    let pending_load = &mut state.pending_load;
     match command {
         PlayerCommand::Prepare | PlayerCommand::Stats(_) => Ok(()),
         PlayerCommand::Configure(options) => {
@@ -786,56 +870,40 @@ fn apply_command(
             subtitle_source_index,
             external_stream_indexes,
         } => {
-            state.external_stream_indexes = external_stream_indexes;
-            *pending_load = Some(PendingLoad {
-                start_seconds,
-                subtitles,
-                audio_source_index,
-                subtitle_source_index,
-            });
-            state.subtitle_chosen = false;
             // Speed is a global option; like Jellyfin, each item starts at 1x.
-            mpv.set_property("speed", Value::Double(1.0))?;
-            mpv.command(&["loadfile", &uri, "replace"])
+            let loading = mpv
+                .set_property("speed", Value::Double(1.0))
+                .and_then(|()| mpv.command(&["loadfile", &uri, "replace"]));
+            *state = LoadState {
+                pending_load: Some(PendingLoad {
+                    start_seconds,
+                    audio_source_index,
+                }),
+                waiting_subtitles: Some(subtitles),
+                uri,
+                wanted_subtitle: subtitle_source_index,
+                external_stream_indexes,
+                ..LoadState::default()
+            };
+            loading
         }
-        PlayerCommand::AddSubtitle {
-            subtitle,
-            preferred_source_index,
-        } => {
-            // The file is still opening, so `finish_load` has not run its own
-            // sub-add loop yet: hand the subtitle over rather than racing it.
-            // Opening a large remux takes long enough that this is the common
-            // case for the first subtitle to arrive.
-            if let Some(load) = pending_load.as_mut() {
-                load.subtitles.push(subtitle);
+        PlayerCommand::AddSubtitle { uri, subtitle } => {
+            if uri != state.uri {
+                tracing::debug!("a subtitle of a file no longer playing was dropped");
                 return Ok(());
             }
-            let Some(path) = subtitle.path.to_str() else {
+            // Nothing to see yet, so `start_subtitles` has not run: hand the
+            // subtitle over rather than racing it. Opening a large remux
+            // takes long enough that this is the common case for the first
+            // subtitle to arrive.
+            if let Some(waiting) = state.waiting_subtitles.as_mut() {
+                waiting.push(subtitle);
                 return Ok(());
-            };
-            // The preference was resolved when playback started; a track the
-            // user has picked since then (including "off") wins over it.
-            let flag = if state.subtitle_chosen {
-                "auto"
-            } else {
-                sub_add_flag(preferred_source_index, &subtitle)
-            };
-            mpv.command(&[
-                "sub-add",
-                path,
-                flag,
-                subtitle.title.as_deref().unwrap_or(""),
-                subtitle.language.as_deref().unwrap_or(""),
-            ])?;
-            tracing::debug!(
-                flag,
-                source_index = ?subtitle.source_index,
-                selected_subtitle = ?mpv.get_i64("sid").ok(),
-                "subtitle attached during playback"
-            );
+            }
+            state.add_subtitle(mpv, &subtitle)?;
             // The track list is the only thing the subtitle menu is built
             // from, so it has to be re-read for the new entry to appear.
-            event_sink(read_tracks(mpv, &state.external_stream_indexes));
+            event_sink(read_tracks(mpv, state));
             Ok(())
         }
         PlayerCommand::TogglePaused => mpv.command(&["cycle", "pause"]),
@@ -867,6 +935,7 @@ fn apply_command(
         }
         PlayerCommand::Stop => {
             log_frame_drops(mpv);
+            state.uri.clear();
             mpv.command(&["stop"])
         }
         PlayerCommand::Shutdown | PlayerCommand::Unload => Ok(()),
@@ -940,9 +1009,20 @@ fn jellyfin_stream_index(ff_index: i64, external_stream_indexes: &[i64]) -> i64 
     )
 }
 
-/// mpv's audio and subtitle tracks, each embedded one carrying its Jellyfin
-/// stream index in `source_index`; files added with `sub-add` carry none.
-fn read_tracks(mpv: &Mpv, external_stream_indexes: &[i64]) -> PlayerEvent {
+/// [`track_lists`] and what is selected, for the player's menus.
+fn read_tracks(mpv: &Mpv, state: &LoadState) -> PlayerEvent {
+    let (audio, subtitles) = track_lists(mpv, state);
+    PlayerEvent::Tracks {
+        audio,
+        subtitles,
+        selected_audio: mpv.get_i64("aid").ok(),
+        selected_subtitle: mpv.get_i64("sid").ok(),
+    }
+}
+
+/// mpv's audio and subtitle tracks, each with its Jellyfin stream index in
+/// `source_index`.
+fn track_lists(mpv: &Mpv, state: &LoadState) -> (Vec<PlayerTrack>, Vec<PlayerTrack>) {
     let count = mpv.get_i64("track-list/count").unwrap_or(0);
     let mut audio = Vec::new();
     let mut subtitles = Vec::new();
@@ -957,11 +1037,10 @@ fn read_tracks(mpv: &Mpv, external_stream_indexes: &[i64]) -> PlayerEvent {
         let language = mpv.get_string(&format!("{prefix}/lang")).ok();
         let title = mpv.get_string(&format!("{prefix}/title")).ok();
         let external_filename = mpv.get_string(&format!("{prefix}/external-filename")).ok();
-        let source_index = mpv
-            .get_i64(&format!("{prefix}/ff-index"))
-            .ok()
-            .filter(|_| external_filename.is_none())
-            .map(|ff_index| jellyfin_stream_index(ff_index, external_stream_indexes));
+        let source_index = state.source_index(
+            external_filename.as_deref(),
+            mpv.get_i64(&format!("{prefix}/ff-index")).ok(),
+        );
         let label = track_label(id, language.as_deref(), title.as_deref());
         let track = PlayerTrack {
             id,
@@ -977,12 +1056,7 @@ fn read_tracks(mpv: &Mpv, external_stream_indexes: &[i64]) -> PlayerEvent {
             _ => {}
         }
     }
-    PlayerEvent::Tracks {
-        audio,
-        subtitles,
-        selected_audio: mpv.get_i64("aid").ok(),
-        selected_subtitle: mpv.get_i64("sid").ok(),
-    }
+    (audio, subtitles)
 }
 
 fn track_label(id: i64, language: Option<&str>, title: Option<&str>) -> String {
@@ -998,53 +1072,40 @@ fn track_label(id: i64, language: Option<&str>, title: Option<&str>) -> String {
     }
 }
 
-fn finish_load(
-    mpv: &Mpv,
-    load: PendingLoad,
-    external_stream_indexes: &[i64],
-) -> Result<(), libmpv::Error> {
+/// Before the first picture: the position and the audio to start with, and no
+/// subtitle, or mpv would show one of its own choosing until
+/// [`start_subtitles`].
+fn prepare_start(mpv: &Mpv, load: &PendingLoad, state: &LoadState) -> Result<(), libmpv::Error> {
     if load.start_seconds > 0.0 {
         mpv.command(&["seek", &load.start_seconds.to_string(), "absolute+exact"])?;
     }
-    for subtitle in &load.subtitles {
-        if let Some(path) = subtitle.path.to_str() {
-            let title = subtitle.title.as_deref().unwrap_or("");
-            let language = subtitle.language.as_deref().unwrap_or("");
-            let flag = sub_add_flag(load.subtitle_source_index, subtitle);
-            mpv.command(&["sub-add", path, flag, title, language])?;
-        }
+    mpv.set_property("sid", Value::Str("no"))?;
+    let (audio, _) = track_lists(mpv, state);
+    if let Some(id) = track_for_source(&audio, load.audio_source_index) {
+        mpv.set_property("aid", Value::Int(id))?;
     }
-    let tracks = match read_tracks(mpv, external_stream_indexes) {
-        PlayerEvent::Tracks {
-            audio, subtitles, ..
-        } => (audio, subtitles),
-        _ => unreachable!("read_tracks always returns a track event"),
-    };
-    if let Some(source_index) = load.audio_source_index
-        && let Some(track) = tracks
-            .0
-            .iter()
-            .find(|track| track.source_index == Some(source_index))
-    {
-        mpv.set_property("aid", Value::Int(track.id))?;
+    Ok(())
+}
+
+/// With the first picture out: the subtitle files, and the subtitle to start
+/// with. mpv prepares its fonts when a subtitle is switched on, for longer
+/// than a drawn frame takes, and nothing else moves meanwhile: done earlier,
+/// it would hold the picture up.
+fn start_subtitles(
+    mpv: &Mpv,
+    files: &[PlayerSubtitleFile],
+    state: &mut LoadState,
+) -> Result<(), libmpv::Error> {
+    for subtitle in files {
+        state.add_subtitle(mpv, subtitle)?;
     }
-    match load.subtitle_source_index {
-        Some(-1) => mpv.set_property("sid", Value::Str("no"))?,
-        Some(source_index) => {
-            let external_path = load
-                .subtitles
-                .iter()
-                .find(|subtitle| subtitle.source_index == Some(source_index))
-                .and_then(|subtitle| subtitle.path.to_str());
-            if let Some(track) = track_for_source(&tracks.1, source_index, external_path) {
-                mpv.set_property("sid", Value::Int(track.id))?;
-            }
-        }
-        None => {}
+    // None while the file of the wanted one is still on its way.
+    let (_, subtitles) = track_lists(mpv, state);
+    if let Some(id) = track_for_source(&subtitles, state.wanted_subtitle) {
+        mpv.set_property("sid", Value::Int(id))?;
     }
     tracing::debug!(
-        audio_source_index = ?load.audio_source_index,
-        subtitle_source_index = ?load.subtitle_source_index,
+        subtitle_source_index = ?state.wanted_subtitle,
         selected_audio = ?mpv.get_i64("aid").ok(),
         selected_subtitle = ?mpv.get_i64("sid").ok(),
         "tracks selected after load"
@@ -1052,33 +1113,13 @@ fn finish_load(
     Ok(())
 }
 
-/// mpv's `sub-add` selection flag for a materialized subtitle.
-///
-/// Only the subtitle the resolved preference names is selected. Every other
-/// one is added with `auto`, which mpv defines as "don't select the subtitle"
-/// once playback has started (both add paths run after FileLoaded). The other
-/// flag, `cached`, is *not* a quiet add: mpv's manual defines it as "select
-/// the subtitle", deduplicated by file name, so using it here turned every
-/// subtitle on as it finished downloading, even for someone who had them off.
-fn sub_add_flag(
-    preferred_source_index: Option<i64>,
-    subtitle: &PlayerSubtitleFile,
-) -> &'static str {
-    match preferred_source_index {
-        Some(index) if subtitle.source_index == Some(index) => "select",
-        _ => "auto",
-    }
-}
-
-fn track_for_source<'a>(
-    tracks: &'a [PlayerTrack],
-    source_index: i64,
-    external_path: Option<&str>,
-) -> Option<&'a PlayerTrack> {
-    tracks.iter().find(|track| {
-        external_path.is_some_and(|path| track.external_filename.as_deref() == Some(path))
-            || (external_path.is_none() && track.source_index == Some(source_index))
-    })
+/// The mpv id of the track that is Jellyfin's stream `source_index`.
+fn track_for_source(tracks: &[PlayerTrack], source_index: Option<i64>) -> Option<i64> {
+    let source_index = source_index?;
+    tracks
+        .iter()
+        .find(|track| track.source_index == Some(source_index))
+        .map(|track| track.id)
 }
 
 fn classify_hwdec(value: &str) -> HardwareDecodePath {
@@ -1146,49 +1187,68 @@ mod tests {
             external_filename: None,
         }];
 
-        assert_eq!(track_for_source(&tracks, 3, None).unwrap().id, 42);
-        assert!(track_for_source(&tracks, 42, None).is_none());
+        assert_eq!(track_for_source(&tracks, Some(3)), Some(42));
+        assert_eq!(track_for_source(&tracks, Some(42)), None);
+        assert_eq!(track_for_source(&tracks, None), None);
     }
 
     #[test]
-    fn resolves_materialized_subtitles_by_their_local_filename() {
-        let tracks = vec![PlayerTrack {
-            id: 17,
-            label: "Signs".into(),
-            source_index: Some(0),
-            language: Some("eng".into()),
-            title: Some("Signs".into()),
-            external_filename: Some("/tmp/jellybridge/signs.srt".into()),
-        }];
-
+    fn every_track_is_numbered_as_jellyfin_numbers_it() {
+        let state = LoadState {
+            external_stream_indexes: vec![0, 1],
+            added_subtitles: vec![
+                ("/tmp/subs/a.srt".to_owned(), 1),
+                ("/tmp/subs/b.srt".to_owned(), 0),
+            ],
+            ..LoadState::default()
+        };
+        // Added files by their path, whatever their names say: two of the
+        // same name are told apart. mpv counts each one's streams from 0.
         assert_eq!(
-            track_for_source(&tracks, 8, Some("/tmp/jellybridge/signs.srt"))
-                .unwrap()
-                .id,
-            17
+            state.source_index(Some("/tmp/subs/a.srt"), Some(0)),
+            Some(1)
         );
-    }
-
-    fn subtitle(source_index: Option<i64>) -> PlayerSubtitleFile {
-        PlayerSubtitleFile {
-            path: PathBuf::from("/tmp/subtitle-0.srt"),
-            source_index,
-            language: None,
-            title: None,
-        }
+        assert_eq!(
+            state.source_index(Some("/tmp/subs/b.srt"), Some(0)),
+            Some(0)
+        );
+        assert_eq!(state.source_index(Some("/tmp/other.srt"), Some(0)), None);
+        // Embedded tracks behind the external ones.
+        assert_eq!(state.source_index(None, Some(2)), Some(4));
+        assert_eq!(state.source_index(None, None), None);
     }
 
     #[test]
-    fn a_late_subtitle_is_only_selected_when_it_is_the_one_that_was_asked_for() {
-        // The subtitle the resolved preference names.
-        assert_eq!(sub_add_flag(Some(2), &subtitle(Some(2))), "select");
-        // A different track: added so it appears in the menu, not selected.
+    fn subtitles_start_once_and_not_on_the_last_sign_of_the_file_before() {
+        let mut state = LoadState {
+            pending_load: Some(PendingLoad {
+                start_seconds: 0.0,
+                audio_source_index: None,
+            }),
+            waiting_subtitles: Some(Vec::new()),
+            ..LoadState::default()
+        };
+        assert!(state.take_subtitles_to_start().is_none(), "still opening");
+        state.pending_load = None;
+        assert!(state.take_subtitles_to_start().is_some());
+        assert!(state.take_subtitles_to_start().is_none(), "a seek");
+    }
+
+    #[test]
+    fn a_late_subtitle_is_only_switched_on_when_it_is_the_one_to_start_with() {
+        let mut state = LoadState {
+            wanted_subtitle: Some(2),
+            ..LoadState::default()
+        };
+        assert_eq!(state.sub_add_flag(2), "select");
+        // A different one: added so it appears in the menu, not selected.
         // (`cached` would select it: mpv defines the flag that way.)
-        assert_eq!(sub_add_flag(Some(2), &subtitle(Some(3))), "auto");
+        assert_eq!(state.sub_add_flag(3), "auto");
+        // The viewer picked another track, or "off", while it was on its way.
+        state.subtitle_chosen = true;
+        assert_eq!(state.sub_add_flag(2), "auto");
         // Subtitles off: nothing arriving late may turn them on.
-        assert_eq!(sub_add_flag(Some(-1), &subtitle(Some(2))), "auto");
-        // No preference at all: the same, the pick is never left to mpv.
-        assert_eq!(sub_add_flag(None, &subtitle(Some(2))), "auto");
+        assert_eq!(LoadState::default().sub_add_flag(2), "auto");
     }
 
     #[test]
