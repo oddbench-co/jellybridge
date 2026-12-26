@@ -1,0 +1,2 @@
+eb44e10d4d11655ec52fe15d71ba58cc4eb6aeb9bf861ea4a17fff9cc2700388  JellyBridge-x86_64.AppImage
+817c54c5d984cadcaca140d869bbdc7a4b85c27e418a657d49ad148fa1cdbc77  JellyBridge-x86_64.AppImage.zsync
