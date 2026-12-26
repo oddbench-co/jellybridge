@@ -1,11 +1,4 @@
-# Sends a published GitHub release to the Linux stores and repositories:
-# the Snap Store, the AUR (jellybridge and jellybridge-bin) and Fedora COPR.
-# It runs when a release is published (the draft from release.yml, once you
-# press Publish) and can be rerun by hand for a tag, for one channel or all.
-#
-# Each channel needs its own credentials in the repository secrets, described
-# in docs/PUBLISHING.md. A channel whose secrets are missing is skipped with a
-# notice, so the workflow is safe to run before every account exists.
+# Publish a reviewed GitHub release. See docs/PUBLISHING.md for credentials.
 name: Publish
 
 on:
@@ -14,13 +7,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: The release tag to publish, e.g. v0.1.0 (must be a published release)
+        description: Latest published release tag, e.g. v0.1.0
         required: true
         type: string
       channels:
-        description: Which channels to publish (comma-separated from snap,aur,copr)
+        description: Channels to publish (comma-separated from snap,aur,copr)
         default: snap,aur,copr
         type: string
+      verify_only:
+        description: Check release files and store access without publishing (skips AUR)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -29,49 +26,95 @@ concurrency:
   group: publish-${{ inputs.tag || github.event.release.tag_name }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 env:
   TAG: ${{ inputs.tag || github.event.release.tag_name }}
-  CHANNELS: ${{ inputs.channels || 'snap,aur,copr' }}
+  VERIFY_ONLY: ${{ inputs.verify_only && 'true' || 'false' }}
 
 jobs:
+  release:
+    name: Validate release
+    if: github.event.release.prerelease != true
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - name: Require the latest published stable version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNELS: ${{ inputs.channels || 'snap,aur,copr' }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag"; exit 1; }
+          [[ "$CHANNELS" =~ ^(snap|aur|copr)(,(snap|aur|copr))*$ ]] || { echo "Invalid channel list"; exit 1; }
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ "$TAG" == "$latest" ]] || { echo "Refusing to publish an older release"; exit 1; }
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   snap:
     name: Snap Store
+    needs: release
     if: contains(inputs.channels || 'snap,aur,copr', 'snap')
     runs-on: ubuntu-24.04
+    environment: snap-store
     timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
     steps:
-      - name: Check the store credentials
-        id: creds
-        env:
-          CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-        run: |
-          if [[ -z "$CREDENTIALS" ]]; then
-            echo "::notice::Snap Store skipped: add the SNAPCRAFT_STORE_CREDENTIALS secret (docs/PUBLISHING.md)"
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Download the snap from the release
-        if: steps.creds.outputs.present == 'true'
-        id: download
+      - name: Download and verify the release snap
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.snap' --dir snap-dist
-          file="$(ls snap-dist/*.snap)"
-          echo "snap=$file" >> "$GITHUB_OUTPUT"
-      - name: Upload to the stable channel
-        if: steps.creds.outputs.present == 'true'
-        uses: snapcore/action-publish@v1
+          file="jellybridge_${VERSION}_amd64.snap"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir snap-dist \
+            --pattern "$file" --pattern SHA256SUMS.txt
+          cd snap-dist
+          awk -v file="$file" '$2 == file { print $1 "  " file }' SHA256SUMS.txt | sha256sum --check -
+      - name: Check Snap Store access and publish to latest/stable
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-        with:
-          snap: ${{ steps.download.outputs.snap }}
-          release: stable
+        run: |
+          : "${SNAPCRAFT_STORE_CREDENTIALS:?Missing Snap Store credentials}"
+          # Canonical Snapcraft 8.14.5 supports the scoped Candid login.
+          docker run --rm -i -v "$PWD/snap-dist:/release:ro" \
+            -e VERSION -e VERIFY_ONLY -e SNAPCRAFT_STORE_CREDENTIALS -e SNAPCRAFT_STORE_AUTH=candid \
+            --entrypoint /bin/bash \
+            ghcr.io/canonical/snapcraft@sha256:c193d3fe0163910272b2df504c2d3c848d6f9b4c7b6d0ddeab9c988a62863b6a \
+            -euo pipefail -s <<'SH'
+          file="/release/jellybridge_${VERSION}_amd64.snap"
+          unsquashfs -cat "$file" meta/snap.yaml | python3 -c '
+          import os, sys, yaml
+          snap = yaml.safe_load(sys.stdin)
+          expected = dict(name="jellybridge", version=os.environ["VERSION"],
+                          architectures=["amd64"], license="GPL-3.0-or-later")
+          if any(snap.get(key) != value for key, value in expected.items()):
+              sys.exit("Unexpected snap metadata")'
+          stable_version() {
+            snapcraft status jellybridge --arch amd64 --track latest |
+              awk '$1 == "latest" && $2 == "amd64" && $3 == "stable" {print $4}'
+          }
+          current=$(stable_version)
+          [[ -n "$current" ]] || { echo "Cannot determine current stable version"; exit 1; }
+          echo "Verified Snap Store access. Current stable version is $current."
+          if [[ "$VERIFY_ONLY" == true || "$current" == "$VERSION" ]]; then
+            exit 0
+          fi
+          dpkg --compare-versions "$current" lt "$VERSION"
+          snapcraft upload --release=stable "$file"
+          [[ "$(stable_version)" == "$VERSION" ]]
+          SH
 
   aur:
     name: AUR
-    if: contains(inputs.channels || 'snap,aur,copr', 'aur')
+    needs: release
+    if: inputs.verify_only != true && contains(inputs.channels || 'snap,aur,copr', 'aur')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -108,35 +151,52 @@ jobs:
 
   copr:
     name: Fedora COPR
+    needs: release
     if: contains(inputs.channels || 'snap,aur,copr', 'copr')
     runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:45
+    environment: fedora-copr
     timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      SPEC: https://raw.githubusercontent.com/${{ github.repository }}/${{ needs.release.outputs.commit }}/packaging/copr/jellybridge.spec
     steps:
-      - uses: actions/checkout@v4
-      - name: Check the COPR credentials
-        id: creds
-        env:
-          LOGIN: ${{ secrets.COPR_LOGIN }}
-          USERNAME: ${{ secrets.COPR_USERNAME }}
-          TOKEN: ${{ secrets.COPR_TOKEN }}
+      - name: Check the tagged spec and vendored sources
         run: |
-          if [[ -z "$LOGIN" || -z "$USERNAME" || -z "$TOKEN" ]]; then
-            echo "::notice::COPR skipped: add the COPR_LOGIN, COPR_USERNAME and COPR_TOKEN secrets (docs/PUBLISHING.md)"
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Build the SRPM and submit it
-        if: steps.creds.outputs.present == 'true'
+          dnf -qy install python3-copr
+          curl --retry 3 -fsSL "$SPEC" -o jellybridge.spec
+          [[ "$(awk '$1 == "Name:" {print $2}' jellybridge.spec)" == jellybridge ]]
+          [[ "$(awk '$1 == "Version:" {print $2}' jellybridge.spec)" == "$VERSION" ]]
+          [[ "$(awk '$1 == "License:" {print $2}' jellybridge.spec)" == GPL-3.0-or-later ]]
+          curl --retry 3 -fsSLI -o /dev/null \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/jellybridge-$VERSION-vendor.tar.xz"
+      - name: Check build permission and submit the tagged spec
+        shell: python3 -u {0}
         env:
           COPR_LOGIN: ${{ secrets.COPR_LOGIN }}
           COPR_USERNAME: ${{ secrets.COPR_USERNAME }}
           COPR_TOKEN: ${{ secrets.COPR_TOKEN }}
           COPR_PROJECT: ${{ vars.COPR_PROJECT || 'oddbench/jellybridge' }}
         run: |
-          version="${TAG#v}"
-          docker run --rm -v "$PWD:/src:ro" -e VERSION="$version" \
-            -e COPR_LOGIN -e COPR_USERNAME -e COPR_TOKEN -e COPR_PROJECT \
-            registry.fedoraproject.org/fedora:latest bash -euc '
-              dnf -q -y install rpm-build rpmdevtools copr-cli >/dev/null
-              /src/scripts/copr.sh submit "$VERSION" /tmp/copr'
+          import os
+          from copr.v3 import Client
+          from copr.v3.helpers import wait, succeeded
+
+          config = {key: os.environ["COPR_" + key.upper()] for key in ("login", "username", "token")}
+          if not all(config.values()):
+              raise SystemExit("Missing COPR credentials")
+          client = Client(dict(config, copr_url="https://copr.fedorainfracloud.org"))
+          owner, project = os.environ["COPR_PROJECT"].split("/")
+          builds = client.build_proxy
+          # Like copr-cli, check the project and build permissions before submitting.
+          builds.check_before_build(owner, project, buildopts={"progress_callback": None})
+          print("Verified COPR build permission.")
+          recent = builds.get_list(owner, project, packagename="jellybridge",
+                                   status="succeeded", pagination={"limit": 1})
+          if recent and recent[0].source_package["version"].startswith(os.environ["VERSION"] + "-"):
+              print(f"Already published by COPR build {recent[0].id}.")
+          elif os.environ["VERIFY_ONLY"] == "false":
+              build = builds.create_from_url(owner, project, os.environ["SPEC"])
+              print(f"Waiting for COPR build {build.id}.")
+              if not succeeded(wait(build)):
+                  raise SystemExit(f"COPR build {build.id} did not succeed")
