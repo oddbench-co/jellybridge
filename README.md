@@ -69,9 +69,10 @@ administration; music and books can be browsed but have no dedicated player.
 
 ## Install
 
-Use the [Linux installation guide](docs/INSTALL-LINUX.md) for APT, DNF,
-Zypper, pacman, Flatpak, Nix or Homebrew. To install for your user with
-Flatpak, run
+The [Linux installation guide](docs/INSTALL-LINUX.md) covers the
+[Snap Store](https://snapcraft.io/jellybridge), Fedora COPR, Flatpak,
+APT, DNF, Zypper, pacman, XBPS, Portage, Pacstall, deb-get, Zero Install, Nix
+and Homebrew. To install for your user with Flatpak, run
 
 ```sh
 flatpak install --user --from https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/jellybridge.flatpakref
@@ -88,7 +89,7 @@ from source.
 | Ubuntu 22.04+, Debian 12+, Linux Mint, Pop!_OS, elementary OS | `jellybridge_<version>_amd64.deb` | Open it with the Software app, or `sudo apt install ./jellybridge_*_amd64.deb` |
 | Fedora, openSUSE | `jellybridge-<version>-1.x86_64.rpm` | `sudo dnf install ./jellybridge-*.rpm` or `sudo zypper install ./jellybridge-*.rpm` |
 | Arch, Manjaro, EndeavourOS | `jellybridge-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U jellybridge-*.pkg.tar.zst` (uses Arch's own mpv) |
-| Any other Linux (glibc 2.35+) | `JellyBridge-<version>-x86_64.AppImage` | Make it executable and run it; AppImageUpdate keeps it current |
+| Other Linux desktops (glibc 2.35+) | [AppImage with X11 support](docs/INSTALL-LINUX.md#appimage) | Verify the download, make it executable and run it |
 | Linux, without root | `jellybridge-<version>-x86_64.tar.gz` | Unpack and run `./install.sh` (installs to `~/.local`) |
 
 JellyBridge needs a graphics driver with OpenGL 2.0 or newer. See the

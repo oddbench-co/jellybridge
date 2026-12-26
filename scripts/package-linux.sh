@@ -2,7 +2,7 @@
 # Wraps the portable bundle from scripts/build-linux.sh into installable
 # packages, each built in a throwaway container (podman or docker):
 #
-#   scripts/package-linux.sh [deb|rpm|appimage|flatpak|tar|arch|snap ...]   (default: all but snap)
+#   scripts/package-linux.sh [deb|rpm|appimage|flatpak|tar|arch|snap|xbps ...]   (snap and xbps opt-in)
 #
 # Output in target/linux/dist/:
 #   jellybridge_<v>_amd64.deb          Ubuntu, Debian, Mint, Pop!_OS, elementary
@@ -12,6 +12,7 @@
 #   jellybridge-<v>-x86_64.tar.gz      ~/.local install via install.sh
 #   jellybridge-<v>-1-x86_64.pkg.tar.zst  Arch, Manjaro, EndeavourOS (system mpv)
 #   jellybridge_<v>_amd64.snap         the Snap Store package (snap/snapcraft.yaml)
+#   jellybridge-<v>_1.x86_64.xbps     Void Linux (glibc)
 set -euo pipefail
 PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ENGINE="$(command -v podman || command -v docker)" || { echo "needs podman or docker" >&2; exit 2; }
@@ -30,8 +31,22 @@ mkdir -p "$DIST" "$CACHE/tools"
 # Rootless podman maps container root to the invoking user already; only
 # docker needs files handed back.
 OWNER=""; [[ "$ENGINE" == *docker ]] && OWNER="$(id -u):$(id -g)"
-run() { # image, script; /src is the repo
-    "$ENGINE" run --rm -v "$PROJECT_DIR:/src" -v "$CACHE:/cache" -e VERSION="$VERSION" -e PKGREL="$PKGREL" -e OWNER="$OWNER" "$1" bash -euc "$2"
+run() { # image, script, optional shell; /src is the repo
+    "$ENGINE" run --rm -v "$PROJECT_DIR:/src" -v "$CACHE:/cache" -e VERSION="$VERSION" -e PKGREL="$PKGREL" -e OWNER="$OWNER" "$1" "${3:-bash}" -euc "$2"
+}
+
+xbps() {
+    run ghcr.io/void-linux/void-glibc:latest '
+        cd /src/target/linux/dist
+        name="jellybridge-${VERSION}_${PKGREL}"
+        deps="glibc>=2.35 libgcc>=0 libstdc++>=0 libglvnd>=0 fontconfig>=0 freetype>=0"
+        deps="$deps harfbuzz>=0 fribidi>=0 libdrm>=0 lcms2>=0 alsa-lib>=0 libpulseaudio>=0 zlib>=0"
+        deps="$deps libxkbcommon>=0 libxkbcommon-x11>=0 wayland>=0 libX11>=0 libXcursor>=0"
+        deps="$deps libXi>=0 libXrandr>=0 hicolor-icon-theme>=0"
+        xbps-create -q -A x86_64 -n "$name" -l GPL-3.0-or-later -D "$deps" \
+            -H https://jellybridge.oddbench.co -m "Oddbench <support@oddbench.co>" \
+            -s "Native Jellyfin desktop client with embedded mpv playback" /src/target/linux/bundle
+        [ -z "$OWNER" ] || chown "$OWNER" "$name.x86_64.xbps"' sh
 }
 
 deb() {
@@ -71,11 +86,23 @@ rpm() {
 
 appimage() {
     run docker.io/library/ubuntu:22.04 '
-        apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends curl ca-certificates file >/dev/null
+        apt-get update -qq >/dev/null
+        apt-get install -y -qq --no-install-recommends curl ca-certificates file patchelf libxkbcommon-x11-0 >/dev/null
         tool=/cache/tools/appimagetool-x86_64.AppImage
         [[ -s $tool ]] || curl -fsSL -o $tool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
         chmod +x $tool
         app=/tmp/JellyBridge.AppDir; rm -rf $app; cp -a /src/target/linux/bundle $app
+        # winit dlopens XKB on X11. Minimal desktops often lack the X11
+        # bridge and its XCB dependency. The executable already searches
+        # this directory, but its RUNPATH does not apply to indirect deps.
+        lib=$app/usr/lib/jellybridge/lib
+        for soname in libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+            cp -L "/usr/lib/x86_64-linux-gnu/$soname" "$lib/$soname"
+        done
+        patchelf --set-rpath "\$ORIGIN" "$lib/libxkbcommon-x11.so.0"
+        for package in libxkbcommon-x11-0 libxcb-xkb1; do
+            install -Dm644 "/usr/share/doc/$package/copyright" "$app/usr/share/doc/jellybridge/licenses/$package.txt"
+        done
         ln -s usr/bin/jellybridge $app/AppRun
         cp $app/usr/share/applications/co.oddbench.JellyBridge.desktop $app/
         cp $app/usr/share/icons/hicolor/256x256/apps/co.oddbench.JellyBridge.png $app/co.oddbench.JellyBridge.png
@@ -85,6 +112,11 @@ appimage() {
         update="gh-releases-zsync|oddbench-co|jellybridge|latest|JellyBridge-*-x86_64.AppImage.zsync"
         cd /src/target/linux/dist
         out=JellyBridge-$VERSION-x86_64.AppImage
+        if [[ "$PKGREL" != 1 ]]; then
+            # Packaging fixes are served separately from immutable release assets.
+            out=JellyBridge-x86_64.AppImage
+            update="zsync|https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/appimage/$out.zsync"
+        fi
         ARCH=x86_64 $tool --appimage-extract-and-run --no-appstream -u "$update" $app $out >/dev/null 2>&1 \
             || ARCH=x86_64 $tool --appimage-extract-and-run --no-appstream -u "$update" $app $out
         [[ -s $out.zsync ]] || { echo "appimagetool wrote no $out.zsync" >&2; exit 1; }
@@ -181,7 +213,7 @@ snap() {
 for f in "${FORMATS[@]}"; do
     echo "== $f"
     case "$f" in
-        deb) deb ;; rpm) rpm ;; appimage) appimage ;; flatpak) flatpak ;; tar) tar_ ;; arch) arch ;; snap) snap ;;
+        deb) deb ;; rpm) rpm ;; appimage) appimage ;; flatpak) flatpak ;; tar) tar_ ;; arch) arch ;; snap) snap ;; xbps) xbps ;;
         *) echo "unknown format: $f" >&2; exit 2 ;;
     esac
 done

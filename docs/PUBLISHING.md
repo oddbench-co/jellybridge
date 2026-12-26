@@ -7,8 +7,9 @@ commands and [Releasing JellyBridge](RELEASING.md) for the release process.
 
 The independent `linux-packages` branch contains the public key, client
 configuration and signed x86-64 repositories served by raw.githubusercontent.com.
-Only the maintainer's machine has the signing key. Keep it outside all
-checkouts. The GitHub Actions store jobs cannot update these repositories.
+Keep the OpenPGP and XBPS private signing keys on the maintainer's machine,
+outside all checkouts. The GitHub Actions store jobs cannot update these
+repositories.
 
 Build from a clean checkout with `scripts/build-linux.sh` and
 `scripts/package-linux.sh`. Update a separate checkout of the package branch
@@ -36,11 +37,40 @@ in `Formula/jellybridge.rb` on main and run `brew test jellybridge`.
   `flatpak build-import-bundle --gpg-sign="$fingerprint" flatpak <bundle>`,
   then `flatpak build-update-repo --gpg-sign="$fingerprint" --generate-static-deltas flatpak`.
   Keep the signed summary, refs, objects and deltas together.
+- For Void Linux, run `scripts/package-linux.sh xbps` and copy the new
+  `.xbps` into `xbps/`. From there, run `xbps-rindex -a <package>`,
+  `xbps-rindex --privkey "$key" --sign --signedby "Oddbench <support@oddbench.co>" .`
+  and `xbps-rindex --privkey "$key" --sign-pkg <package>`. XBPS uses a
+  dedicated RSA key. Publish the package, its `.sig2` and `x86_64-repodata`.
+  Check the key fingerprint and install with a clean glibc Void client.
+- For Zero Install, add a version to `0install/JellyBridge.xml` with the
+  signed release tarball's size and digest. Run
+  `0install digest --algorithm=sha256new <archive> <top-level-directory>`
+  to compute the digest after extraction. Replace the feed's trailing
+  Base64 signature with a fresh detached OpenPGP signature of the XML,
+  keep the public key alongside it and test with `0install run`.
+- For Pacstall, update `packages/jellybridge-deb/jellybridge-deb.pacscript`
+  to match the signed DEB and SHA-256. Regenerate `.SRCINFO` and the matching
+  entry in `srclist`. The [upstream submission](https://github.com/pacstall/pacstall-programs/pull/9805)
+  is separate from the project repository.
 
 Verify signatures, test installs, then push the indexes and packages in one
 commit. Verify again from clean clients using the public URLs. Use the same
 signed RPM and pacman package for the GitHub release. Sign the checksum list
 after all release files are in place.
+
+## Package definitions on separate branches
+
+- The [deb-get branch](https://github.com/oddbench-co/jellybridge/tree/deb-get)
+  contains `50-oddbench/manifest` and `50-oddbench/packages/jellybridge`.
+  Keep the directory name in sync with the client configuration. Deb-get
+  downloads the whole GitHub branch archive on every refresh. The definition
+  uses the signed APT repository and needs no per-version update.
+- The [Gentoo branch](https://github.com/oddbench-co/jellybridge/tree/gentoo)
+  is a Portage overlay. Rename the ebuild under `media-video/jellybridge-bin`
+  for the new version. Regenerate its `Manifest` from the verified release
+  tarball with `ebuild <file> manifest`, then test dependency resolution,
+  `ebuild <file> clean package` and a sync from the published overlay.
 
 ## Other channels
 
@@ -53,7 +83,7 @@ access and review. A successful build alone does not establish a listing.
 | AUR `jellybridge` | `yay -S jellybridge` | built from source against Arch's mpv | `publish.yml` → `scripts/aur.sh` |
 | AUR `jellybridge-bin` | `yay -S jellybridge-bin` | the portable bundle, installs in seconds | same |
 | Fedora COPR | `sudo dnf copr enable oddbench/jellybridge && sudo dnf install jellybridge` | built from source against Fedora's mpv | `publish.yml` → COPR build from the tagged spec |
-| AppImage | download, make executable | the portable bundle; updates itself with AppImageUpdate | `release.yml` (`.AppImage` + `.zsync`) |
+| AppImage | [verify and run](INSTALL-LINUX.md#appimage) | portable bundle with X11 keyboard support | release assets and the project repository |
 | Flathub | `flatpak install flathub co.oddbench.JellyBridge` | built from source on Flathub's builders | a manifest you write and submit by hand (below) |
 
 ## Automatic publishing
@@ -199,20 +229,25 @@ run `scripts/copr.sh submit 0.1.0 /tmp/copr` on Fedora with the desired version.
 The AppImage carries update information
 (`gh-releases-zsync|oddbench-co|jellybridge|latest|JellyBridge-*-x86_64.AppImage.zsync`),
 and `release.yml` publishes the matching `.zsync` file, so AppImageUpdate and
-AppImageLauncher fetch new releases as deltas. The AppImage can also be
-listed on https://appimage.github.io: fork `AppImage/appimage.github.io`, add
-`data/JellyBridge` containing the repository URL, and open a pull request;
-their bot tests the latest release's AppImage. Do this once the first
-release is public.
+AppImageLauncher can fetch new releases as deltas.
+
+The [AppImageHub submission](https://github.com/AppImage/appimage.github.io/pull/14567)
+and [AM/AppMan request](https://github.com/ivan-hc/AM/issues/3222) refer to
+the stable URL on `linux-packages`. For each version, also run
+`JELLYBRIDGE_PKGREL=2 scripts/package-linux.sh appimage` to build
+`JellyBridge-x86_64.AppImage` with a direct update URL. Copy the file
+and its `.zsync` into `appimage/` on the package branch. Regenerate
+`SHA256SUMS.txt` there and sign it as `SHA256SUMS.txt.asc`. Check startup
+on a minimal X11 desktop without the system XKB bridge. Leave previous
+GitHub release assets intact.
 
 ## Flathub
 
-Flathub is the one channel this repository does not feed automatically, and
-the manifest is not in the tree. Flathub's policy, as of October 2026,
-requires that manifests contain no AI-generated or AI-assisted content and
-that no AI tool opens or automates a submission pull request; it also asks
-that AI-assisted material in the application be disclosed in the submission.
-So the manifest and the submission are yours to write. What it needs:
+The project Flatpak remote is separate from Flathub. The
+[Flathub requirements](https://docs.flathub.org/docs/for-app-authors/requirements)
+require a human to write the manifest without AI assistance and submit the
+pull request manually. Disclose AI assistance in the application itself
+when submitting.
 
 - The app id `co.oddbench.JellyBridge` is domain-based, so verification is a
   token at `https://oddbench.co/.well-known/org.flathub.VerifiedApps.txt`

@@ -1,10 +1,28 @@
 # Install JellyBridge on Linux
 
 JellyBridge is an open source Jellyfin desktop player under
-[GPL-3.0-or-later](../LICENSE). These x86-64 packages come from
-[Oddbench's signed repositories](https://github.com/oddbench-co/jellybridge/tree/linux-packages).
-Choose one method. Future releases in that repository arrive with normal
-package updates.
+[GPL-3.0-or-later](../LICENSE). Choose one installation method for your
+x86-64 Linux desktop. Oddbench publishes the packages through the Snap Store,
+Fedora COPR and [project repositories](https://github.com/oddbench-co/jellybridge/tree/linux-packages).
+
+## Snap Store
+
+On systems with snapd, install the [stable snap](https://snapcraft.io/jellybridge).
+
+```sh
+sudo snap install jellybridge
+```
+
+## Fedora COPR
+
+The [Oddbench COPR build](https://copr.fedorainfracloud.org/coprs/oddbench/jellybridge/)
+uses Fedora's mpv and codecs. For playback with bundled codecs, use Flatpak,
+the snap or the [project RPM](#fedora).
+
+```sh
+sudo dnf copr enable oddbench/jellybridge
+sudo dnf install jellybridge
+```
 
 ## Flatpak
 
@@ -17,6 +35,84 @@ flatpak run co.oddbench.JellyBridge
 
 The app comes from JellyBridge. Flatpak can also offer to install the
 Freedesktop runtime from Flathub.
+
+To browse the app in a software center with Flatpak support, add the
+[JellyBridge repository](https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/jellybridge.flatpakrepo)
+and refresh the catalog. You can check the listing in a terminal.
+
+```sh
+flatpak remote-add --user --if-not-exists jellybridge https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/jellybridge.flatpakrepo
+flatpak update --user --appstream jellybridge
+flatpak search JellyBridge
+```
+
+## Void Linux
+
+Use the signed XBPS repository on **x86-64 glibc** systems. When XBPS
+prompts to import the Oddbench RSA key, check that its fingerprint is
+`84:8b:a3:42:0b:e6:df:03:88:61:25:79:74:87:23:e8`. Stop if it differs.
+XBPS uses a separate key from the OpenPGP key below.
+
+```sh
+sudo mkdir -p /etc/xbps.d
+echo 'repository=https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/xbps' | sudo tee /etc/xbps.d/20-jellybridge.conf
+sudo xbps-install -S jellybridge
+```
+
+## Gentoo
+
+The [project overlay](https://github.com/oddbench-co/jellybridge/tree/gentoo)
+provides `media-video/jellybridge-bin` for amd64 glibc desktops. The
+package uses the testing keyword `~amd64`. It needs X11 support in
+libglvnd and libxkbcommon, including on systems that also use Wayland.
+
+```sh
+sudo mkdir -p /etc/portage/repos.conf
+curl -fsSLo jellybridge.conf https://raw.githubusercontent.com/oddbench-co/jellybridge/gentoo/jellybridge.conf
+sudo install -m 644 jellybridge.conf /etc/portage/repos.conf/jellybridge.conf
+sudo emaint sync -r jellybridge
+```
+
+On stable systems, add `media-video/jellybridge-bin ~amd64` to
+`/etc/portage/package.accept_keywords` or to a file inside it if it is
+a directory. Then run `sudo emerge --ask media-video/jellybridge-bin`.
+
+## Pacstall
+
+On Ubuntu 22.04+, Debian 12+ or a compatible derivative, add the
+[project's Pacstall repository](https://github.com/oddbench-co/jellybridge/tree/linux-packages/packages/jellybridge-deb).
+Review the pacscript when prompted. It checks the SHA-256 of the DEB.
+
+```sh
+pacstall -A https://github.com/oddbench-co/jellybridge/tree/linux-packages @oddbench
+pacstall -I jellybridge-deb@oddbench
+```
+
+## deb-get
+
+With deb-get 0.5.0 or newer, add the
+[Oddbench definition](https://github.com/oddbench-co/jellybridge/blob/deb-get/50-oddbench/packages/jellybridge)
+on Ubuntu 22.04+, Debian 12+ or a compatible derivative. This sets up the
+same signed APT repository as the manual instructions below. Use only one
+of these methods.
+
+```sh
+echo 'https://raw.githubusercontent.com/oddbench-co/jellybridge/deb-get/50-oddbench' | sudo tee /etc/deb-get/50-oddbench.repo
+sudo deb-get update --repos-only
+sudo deb-get install jellybridge
+```
+
+## Zero Install
+
+On a desktop with glibc 2.35 or later, run the signed feed without a
+system-wide installation. On X11 you need the XKB bridge, such as
+`libxkbcommon-x11-0` on Debian or Ubuntu. Trust the signing key for
+`raw.githubusercontent.com` only if its fingerprint matches
+`2D8F 7691 0788 C0A7 474C  CB31 E8FE 478A 04F7 5C39`.
+
+```sh
+0install run https://raw.githubusercontent.com/oddbench-co/jellybridge/linux-packages/0install/JellyBridge.xml
+```
 
 ## Nix
 
@@ -42,7 +138,7 @@ brew install oddbench-co/jellybridge/jellybridge
 jellybridge
 ```
 
-## Check the signing key for native packages
+## Check the signing key for AppImage, APT, RPM and pacman
 
 For the commands below, use a terminal with curl and GnuPG installed.
 Download the public key in a temporary directory.
@@ -58,6 +154,31 @@ Check that the primary fingerprint matches
 `2D8F 7691 0788 C0A7 474C  CB31 E8FE 478A 04F7 5C39`.
 If it differs, stop. In the same terminal, follow the instructions for
 your distribution.
+
+## AppImage
+
+Use the [project AppImage](https://github.com/oddbench-co/jellybridge/tree/linux-packages/appimage)
+on glibc 2.35 or later. This build bundles the X11 keyboard libraries
+missing from some minimal desktops. After the signing key check above,
+download and verify the image in the same directory.
+
+```sh
+curl -fsSLO "$repo/appimage/JellyBridge-x86_64.AppImage"
+curl -fsSLO "$repo/appimage/SHA256SUMS.txt"
+curl -fsSLO "$repo/appimage/SHA256SUMS.txt.asc"
+gpg --dearmor --output jellybridge.gpg jellybridge.asc
+gpgv --keyring ./jellybridge.gpg SHA256SUMS.txt.asc SHA256SUMS.txt &&
+  sha256sum --check --ignore-missing SHA256SUMS.txt
+```
+
+After a good signature and `JellyBridge-x86_64.AppImage: OK`, copy it
+to your home directory and run it. AppImageUpdate can use the matching
+`.zsync` file for later updates.
+
+```sh
+install -Dm755 JellyBridge-x86_64.AppImage "$HOME/Applications/JellyBridge-x86_64.AppImage"
+"$HOME/Applications/JellyBridge-x86_64.AppImage"
+```
 
 ## Debian, Ubuntu and Mint
 
