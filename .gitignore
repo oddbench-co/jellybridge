@@ -4,9 +4,13 @@ target/
 # IDE project state
 .idea/
 
-# Local machine and assistant state
+# Local machine and assistant state. The Spec Kit skills are the exception:
+# they are project files (written by `specify`), so a clone has them.
 .gitdata/
-.claude/
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/speckit-*/
 .codex/
 .agents/
 
